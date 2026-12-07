@@ -130,7 +130,7 @@ void main() {
     });
 
     test('Now Playing widget is embedded with a shared App Group', () {
-      const group = 'group.com.bstream.bstreamMusic';
+      const group = 'group.com.pedrowongjp.pmusic';
       final project = File(
         'ios/Runner.xcodeproj/project.pbxproj',
       ).readAsStringSync();
@@ -139,11 +139,13 @@ void main() {
         project,
         contains('NowPlayingWidget.appex in Embed Foundation Extensions'),
       );
-      expect(project, contains('com.bstream.bstreamMusic.NowPlayingWidget'));
+      expect(project, contains('com.pedrowongjp.pmusic.NowPlayingWidget'));
       for (final path in <String>[
         'ios/Runner/DebugProfile.entitlements',
         'ios/Runner/Release.entitlements',
         'ios/NowPlayingWidget/NowPlayingWidget.entitlements',
+        'ios/Runner/AppDelegate.swift',
+        'ios/NowPlayingWidget/NowPlayingWidget.swift',
       ]) {
         expect(File(path).readAsStringSync(), contains(group));
       }

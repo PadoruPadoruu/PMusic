@@ -1,7 +1,7 @@
 import SwiftUI
 import WidgetKit
 
-private let groupId = "group.com.bstream.bstreamMusic"
+private let groupId = "group.com.pedrowongjp.pmusic"
 private let widgetKind = "BStreamNowPlaying"
 private let glassWidgetKind = "BStreamNowPlayingGlass"
 private let defaultArtworkBackdrop = Color(red: 0.07, green: 0.12, blue: 0.17)

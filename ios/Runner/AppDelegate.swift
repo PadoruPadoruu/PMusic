@@ -39,7 +39,7 @@ final class BStreamWidgetActionRelay {
   private var audioOutputPlugin: BStreamAudioOutputPlugin?
   private var localAudioQualityPlugin: IOSLocalAudioQualityPlugin?
   private var castPlugin: BStreamCastPlugin?
-  private let widgetGroup = "group.com.bstream.bstreamMusic"
+  private let widgetGroup = "group.com.pedrowongjp.pmusic"
   private let widgetArtworkQueue = DispatchQueue(label: "com.bstream.homeWidget.artwork", qos: .utility)
 
   private func widgetCoverName(_ trackId: String) -> String {
