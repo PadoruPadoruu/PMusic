@@ -124,6 +124,72 @@ void main() {
   });
 
   test(
+    'an explicitly empty LM shelf without a contents field is complete',
+    () async {
+      final snapshot = await _gateway(
+        _Transport([
+          {
+            'contents': [
+              {
+                'musicPlaylistShelfRenderer': {'playlistId': 'LM'},
+              },
+            ],
+          },
+        ]),
+      ).getPlaylist('LM');
+      expect(snapshot.isComplete, isTrue);
+      expect(snapshot.summary?.itemCount, 0);
+      expect(snapshot.entries, isEmpty);
+    },
+  );
+
+  test(
+    'LM absence, malformed contents and continuation are not empty proof',
+    () async {
+      for (final response in [
+        {},
+        {
+          'contents': [
+            {
+              'musicPlaylistShelfRenderer': {
+                'playlistId': 'LM',
+                'contents': null,
+              },
+            },
+          ],
+        },
+        {
+          'contents': [
+            {
+              'musicPlaylistShelfRenderer': {
+                'playlistId': 'LM',
+                'continuations': [
+                  {
+                    'nextContinuationData': {'continuation': 'more'},
+                  },
+                ],
+              },
+            },
+          ],
+        },
+        {
+          'contents': [
+            {
+              'musicPlaylistShelfRenderer': {'playlistId': 'PL-not-LM'},
+            },
+          ],
+        },
+      ]) {
+        final snapshot = await _gateway(
+          _Transport([response]),
+        ).getPlaylist('LM');
+        expect(snapshot.isComplete, isFalse);
+        expect(snapshot.diagnostic, isNotNull);
+      }
+    },
+  );
+
+  test(
     'missing continuation cannot complete a declared 250-song playlist',
     () async {
       final snapshot = await _gateway(
@@ -133,6 +199,39 @@ void main() {
       expect(snapshot.entries, hasLength(100));
       expect(snapshot.isComplete, isFalse);
       expect(snapshot.termination, RemotePaginationTermination.invalidResponse);
+    },
+  );
+
+  test(
+    'explicit empty LM notice is accepted only for authenticated LM',
+    () async {
+      Map<String, Object?> response(String loggedIn) => {
+        'responseContext': {
+          'serviceTrackingParams': [
+            {
+              'service': 'GFEEDBACK',
+              'params': [
+                {'key': 'browse_id', 'value': 'VLLM'},
+                {'key': 'logged_in', 'value': loggedIn},
+              ],
+            },
+          ],
+        },
+        'contents': [
+          {
+            'musicNotifierShelfRenderer': {'title': _runs('No songs here yet')},
+          },
+        ],
+      };
+      final empty = await _gateway(
+        _Transport([response('1')]),
+      ).getPlaylist('LM');
+      expect(empty.isComplete, isTrue);
+      expect(empty.entries, isEmpty);
+      final signedOut = await _gateway(
+        _Transport([response('0')]),
+      ).getPlaylist('LM');
+      expect(signedOut.isComplete, isFalse);
     },
   );
 
@@ -363,6 +462,89 @@ void main() {
     },
   );
 
+  test('saved playlist creation tile is not a library entry', () async {
+    final collection = await _gateway(
+      _Transport([
+        _grid([
+          _newPlaylistTile(),
+          _collectionCard('VLPL-local-account', 'Owned playlist'),
+        ], next: 'next-playlists'),
+        _modern([_collectionCard('VLPL-another', 'Another playlist')]),
+      ]),
+    ).getSavedPlaylists();
+
+    expect(collection.isComplete, isTrue);
+    expect(collection.pagesFetched, 2);
+    expect(collection.playlists.map((playlist) => playlist.playlistId), [
+      'PL-local-account',
+      'PL-another',
+    ]);
+  });
+
+  test('an empty account can contain only the creation tile', () async {
+    final collection = await _gateway(
+      _Transport([
+        _grid([_newPlaylistTile()]),
+      ]),
+    ).getSavedPlaylists();
+
+    expect(collection.isComplete, isTrue);
+    expect(collection.playlists, isEmpty);
+  });
+
+  test('recognizes a creation action attached to the tile title', () async {
+    final collection = await _gateway(
+      _Transport([
+        _grid([
+          {
+            'musicTwoRowItemRenderer': {
+              'title': {
+                'runs': [
+                  {
+                    'text': 'New playlist',
+                    'navigationEndpoint': {'createPlaylistEndpoint': {}},
+                  },
+                ],
+              },
+            },
+          },
+        ]),
+      ]),
+    ).getSavedPlaylists();
+
+    expect(collection.isComplete, isTrue);
+    expect(collection.playlists, isEmpty);
+  });
+
+  test(
+    'an unidentified non-creation card remains an incomplete read',
+    () async {
+      final collection = await _gateway(
+        _Transport([
+          _grid([
+            _collectionCard('VLPL-real', 'Real playlist'),
+            {
+              'musicTwoRowItemRenderer': {
+                'title': {
+                  'runs': [
+                    {'text': 'Missing playlist identity'},
+                  ],
+                },
+                'navigationEndpoint': {'unrecognizedEndpoint': {}},
+              },
+            },
+          ]),
+        ]),
+      ).getSavedPlaylists();
+
+      expect(collection.isComplete, isFalse);
+      expect(
+        collection.termination,
+        RemotePaginationTermination.invalidResponse,
+      );
+    },
+  );
+
   test(
     'saved-playlist and subscription continuations keep their accumulated data',
     () async {
@@ -549,6 +731,21 @@ Map<String, Object?> _grid(List<Object?> items, {String? next}) => {
       },
     },
   ],
+};
+
+Map<String, Object?> _newPlaylistTile() => {
+  'musicTwoRowItemRenderer': {
+    'title': _runs('Nueva playlist'),
+    'navigationEndpoint': {
+      'createPlaylistEndpoint': {
+        'createPlaylistDialog': {
+          'createPlaylistDialogRenderer': {
+            'dialogTitle': _runs('New playlist'),
+          },
+        },
+      },
+    },
+  },
 };
 
 Map<String, Object?> _collectionCard(

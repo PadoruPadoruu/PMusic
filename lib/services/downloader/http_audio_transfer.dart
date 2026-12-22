@@ -1,6 +1,11 @@
 import 'dart:async';
+import 'dart:convert';
+import 'dart:developer' as developer;
 import 'dart:io';
 import 'dart:math' as math;
+import 'dart:typed_data';
+
+import 'package:crypto/crypto.dart';
 
 /// Creates the [HttpClient] used for one transfer attempt.
 ///
@@ -20,9 +25,8 @@ enum HttpAudioRangeTransport { header, queryParameter }
 
 /// Splits one logical media entity into bounded sequential requests.
 ///
-/// Some media CDNs intentionally pace an unbounded response near playback
-/// speed. Bounded ranges preserve the exact bytes while allowing the CDN to
-/// serve downloads at the available network throughput.
+/// Use only for media sources that explicitly need bounded requests. Ordinary
+/// HTTP entities should use a continuous GET with validated Range resumption.
 final class HttpAudioRangePlan {
   const HttpAudioRangePlan({
     required this.totalBytes,
@@ -132,11 +136,11 @@ class HttpAudioTransferResult {
 class HttpAudioTransfer {
   HttpAudioTransfer({
     HttpAudioClientFactory? clientFactory,
-    this.connectionTimeout = const Duration(seconds: 15),
-    this.idleTimeout = const Duration(seconds: 20),
-    this.totalTimeout = const Duration(minutes: 15),
-    this.maxRetries = 2,
-    this.retryDelay = const Duration(milliseconds: 250),
+    this.connectionTimeout = const Duration(seconds: 25),
+    this.idleTimeout = const Duration(seconds: 45),
+    this.totalTimeout = const Duration(minutes: 30),
+    this.maxRetries = 4,
+    this.retryDelay = const Duration(milliseconds: 750),
     this.cancellationPollInterval = const Duration(milliseconds: 50),
   }) : clientFactory = clientFactory ?? _createHttpClient {
     _requirePositive(connectionTimeout, 'connectionTimeout');
@@ -162,7 +166,7 @@ class HttpAudioTransfer {
   /// Wall-clock cap for HTTP work, retries, retry delays, and promotion.
   final Duration totalTimeout;
 
-  /// Number of retries after the initial network attempt.
+  /// Number of retries without making new safely resumable progress.
   final int maxRetries;
   final Duration retryDelay;
   final Duration cancellationPollInterval;
@@ -176,9 +180,10 @@ class HttpAudioTransfer {
   ///
   /// `Range` is managed from the `.part` length and any caller-provided Range
   /// header is ignored. Strong ETag/Last-Modified validators are persisted in
-  /// a small sidecar and sent as `If-Range`; a caller may also provide its own
-  /// `If-Range` header. A legacy partial without either validator is retained
+  /// a small resource-bound sidecar and sent as `If-Range`; a caller may also
+  /// provide its own `If-Range` header. An unverifiable partial is retained
   /// until valid media bytes arrive, then safely restarted from byte zero.
+  /// A known [expectedContentLength] is also enforced for chunked responses.
   /// [cancellationEvents] aborts an active transfer on demand. Use
   /// [isCancelled] to also detect cancellation before a listener is attached.
   Future<HttpAudioTransferResult> download({
@@ -186,6 +191,7 @@ class HttpAudioTransfer {
     required File destination,
     Map<String, String> headers = const <String, String>{},
     HttpAudioRangePlan? rangePlan,
+    int? expectedContentLength,
     HttpAudioTransferProgressCallback? onProgress,
     HttpAudioTransferCancellationCallback? isCancelled,
     Stream<void>? cancellationEvents,
@@ -201,6 +207,16 @@ class HttpAudioTransfer {
         rangePlan,
         'rangePlan',
         'Range totals, chunk size, and query parameter must be valid.',
+      );
+    }
+    if (expectedContentLength != null &&
+        (expectedContentLength <= 0 ||
+            (rangePlan != null &&
+                expectedContentLength != rangePlan.totalBytes))) {
+      throw ArgumentError.value(
+        expectedContentLength,
+        'expectedContentLength',
+        'The expected entity length must be positive and match the range plan.',
       );
     }
 
@@ -220,6 +236,7 @@ class HttpAudioTransfer {
       destination: destination,
       headers: Map<String, String>.unmodifiable(headers),
       rangePlan: rangePlan,
+      expectedContentLength: expectedContentLength ?? rangePlan?.totalBytes,
       onProgress: onProgress,
       isCancelled: isCancelled,
       cancellationEvents: cancellationEvents,
@@ -250,6 +267,7 @@ class _HttpAudioTransferRun {
     required this.destination,
     required this.headers,
     required this.rangePlan,
+    required this.expectedContentLength,
     required this.onProgress,
     required this.isCancelled,
     required this.cancellationEvents,
@@ -263,9 +281,11 @@ class _HttpAudioTransferRun {
   final File validatorFile;
   final Map<String, String> headers;
   final HttpAudioRangePlan? rangePlan;
+  final int? expectedContentLength;
   final HttpAudioTransferProgressCallback? onProgress;
   final HttpAudioTransferCancellationCallback? isCancelled;
   final Stream<void>? cancellationEvents;
+  late final String _resourceFingerprint = _fingerprintUri(uri);
 
   final Completer<void> _terminalAbort = Completer<void>();
   Timer? _totalTimer;
@@ -278,6 +298,9 @@ class _HttpAudioTransferRun {
   StackTrace? _cancellationCallbackStack;
   _EntityValidator? _entityValidator;
   bool _resumed = false;
+  bool _restartRequired = false;
+  bool _disableHeaderRanges = false;
+  int _confirmedBytes = 0;
 
   Future<HttpAudioTransferResult> run() async {
     try {
@@ -286,11 +309,11 @@ class _HttpAudioTransferRun {
       _throwIfTerminal();
       await destination.parent.create(recursive: true);
 
-      _RetryableTransferFailure? lastFailure;
-      StackTrace? lastStack;
       final maximumAttempts = owner.maxRetries + 1;
+      var attemptsSinceProgress = 0;
+      var lastConfirmedBytes = await _resumeOffset();
 
-      for (var attempt = 1; attempt <= maximumAttempts; attempt++) {
+      for (var attempt = 1; ; attempt++) {
         _throwIfTerminal();
         try {
           final completedLength = await _attempt(attempt);
@@ -327,24 +350,37 @@ class _HttpAudioTransferRun {
           if (failure == null) {
             Error.throwWithStackTrace(error, stackTrace);
           }
-          lastFailure = failure;
-          lastStack = stackTrace;
-
-          if (attempt >= maximumAttempts) {
-            break;
+          // A slowly advancing download may hit independent interruptions.
+          // Give newly saved, resumable bytes a fresh retry budget while the
+          // global deadline still bounds the complete transfer.
+          if (_confirmedBytes > lastConfirmedBytes) {
+            lastConfirmedBytes = _confirmedBytes;
+            attemptsSinceProgress = 0;
           }
-          await _waitBeforeRetry(attempt);
+          attemptsSinceProgress++;
+          if (attemptsSinceProgress >= maximumAttempts) {
+            Error.throwWithStackTrace(
+              HttpAudioTransferException(
+                '${failure.message} Retry limit reached.',
+                kind: failure.kind,
+                statusCode: failure.statusCode,
+                cause: failure.cause ?? failure,
+              ),
+              stackTrace,
+            );
+          }
+          developer.log(
+            'Retrying audio transfer after ${failure.kind.name}'
+            '${failure.statusCode == null ? '' : ' (HTTP ${failure.statusCode})'}'
+            '; attempt ${attempt + 1}, saved bytes: $_confirmedBytes.',
+            name: 'BStream.AudioTransfer',
+          );
+          await _waitBeforeRetry(
+            attemptsSinceProgress,
+            retryAfter: failure.retryAfter,
+          );
         }
       }
-
-      final failure = lastFailure!;
-      final error = HttpAudioTransferException(
-        '${failure.message} Retry limit reached.',
-        kind: failure.kind,
-        statusCode: failure.statusCode,
-        cause: failure.cause ?? failure,
-      );
-      Error.throwWithStackTrace(error, lastStack ?? StackTrace.current);
     } finally {
       _stopWatchdogs();
       _activeRequest = null;
@@ -355,7 +391,7 @@ class _HttpAudioTransferRun {
 
   Future<int> _attempt(int attempt) async {
     var requestedOffset = await _resumeOffset();
-    final segmented = rangePlan;
+    var segmented = _disableHeaderRanges ? null : rangePlan;
     if (segmented != null && requestedOffset >= segmented.totalBytes) {
       // The newly resolved representation must still be read before a complete
       // old `.part` can be trusted. Restart instead of promoting bytes whose
@@ -373,6 +409,20 @@ class _HttpAudioTransferRun {
       while (true) {
         _pollCancellation();
         _throwIfTerminal();
+        if (segmented?.transport == HttpAudioRangeTransport.header &&
+            requestedOffset > 0 &&
+            !_hasStrongResumeIdentity) {
+          // Separate unvalidated HTTP responses can belong to different
+          // representations. Never assemble fixed blocks without a strong
+          // identity. Preserve the existing partial until a valid replacement
+          // body arrives, and use ordinary GET for all subsequent attempts.
+          _disableHeaderRanges = true;
+          segmented = null;
+          _restartRequired = true;
+          _entityValidator = null;
+          requestedOffset = 0;
+          resumingExistingPartial = false;
+        }
         final requestedRange = segmented == null
             ? null
             : _RequestedAudioRange(
@@ -400,6 +450,9 @@ class _HttpAudioTransferRun {
             'The ranged audio transfer did not make progress.',
             kind: HttpAudioTransferFailureKind.invalidRange,
           );
+        }
+        if (completedLength > _confirmedBytes) {
+          _confirmedBytes = completedLength;
         }
         requestedOffset = completedLength;
         resumingExistingPartial = false;
@@ -435,6 +488,9 @@ class _HttpAudioTransferRun {
       }
       request.headers.set(entry.key, entry.value);
     }
+    if (!_containsHeader(headers, HttpHeaders.acceptEncodingHeader)) {
+      request.headers.set(HttpHeaders.acceptEncodingHeader, 'identity');
+    }
     final headerRange =
         requestedRange?.transport == HttpAudioRangeTransport.header
         ? requestedRange
@@ -461,14 +517,27 @@ class _HttpAudioTransferRun {
     _pollCancellation();
     _throwIfTerminal();
 
+    // Stable provider URLs often redirect to temporary storage URLs. Validators
+    // are scoped to the final resource, not merely the redirecting endpoint.
+    final responseFingerprint = response.redirects.isEmpty
+        ? _resourceFingerprint
+        : _fingerprintUri(
+            response.redirects.fold(
+              requestUri,
+              (Uri current, redirect) => current.resolveUri(redirect.location),
+            ),
+          );
     if (response.statusCode == HttpStatus.requestedRangeNotSatisfiable &&
         requestedOffset > 0) {
       final remoteLength = _parseUnsatisfiedContentRangeTotal(
         response.headers.value(HttpHeaders.contentRangeHeader),
       );
-      await response.drain<void>();
       if (remoteLength == requestedOffset &&
+          (expectedContentLength == null ||
+              remoteLength == expectedContentLength) &&
           _hasStrongResumeIdentity &&
+          (_entityValidator == null ||
+              _entityValidator!.responseFingerprint == responseFingerprint) &&
           _strongResumeIdentityMatches(response.headers)) {
         _resumed = true;
         _reportProgress(
@@ -511,6 +580,7 @@ class _HttpAudioTransferRun {
           kind: failure.kind,
           statusCode: response.statusCode,
           cause: failure,
+          retryAfter: _retryAfter(response.headers),
         );
       }
       throw failure;
@@ -520,14 +590,32 @@ class _HttpAudioTransferRun {
       response,
       requestedOffset: requestedOffset,
       requestedRange: requestedRange,
+      expectedContentLength: expectedContentLength,
     );
     _validateContentType(response.headers);
-    final responseValidator = _extractResponseValidator(response.headers);
+    final responseValidator = _extractResponseValidator(
+      response.headers,
+      responseFingerprint,
+    );
     if (plan.append &&
         _entityValidator != null &&
-        !_entityValidator!.matches(response.headers)) {
-      throw const HttpAudioTransferException(
-        'The remote audio entity changed during range continuation.',
+        (!_entityValidator!.matches(response.headers) ||
+            _entityValidator!.responseFingerprint != responseFingerprint)) {
+      // Start a new entity without appending incompatible bytes. Retain the
+      // previous partial until the new response passes prefix validation.
+      _restartRequired = true;
+      if (requestedRange != null &&
+          _entityValidator!.responseFingerprint != responseFingerprint) {
+        // A provider may issue a fresh redirect for every request. Fixed
+        // blocks cannot safely be assembled from different resources; let
+        // the downloader switch to its existing ordinary-GET fallback.
+        throw const HttpAudioTransferException(
+          'The ranged audio resource changed between requests.',
+          kind: HttpAudioTransferFailureKind.invalidRange,
+        );
+      }
+      throw const _RetryableTransferFailure(
+        'The remote audio entity changed. Restarting the transfer.',
         kind: HttpAudioTransferFailureKind.invalidRange,
       );
     }
@@ -613,6 +701,14 @@ class _HttpAudioTransferRun {
     final sniffPayload = plan.startingBytes == 0;
     final pendingChunks = <List<int>>[];
     final prefix = <int>[];
+    // Bound memory and combine small socket reads before crossing the file I/O
+    // boundary. Persist the first bytes immediately for cancellation/resume.
+    final buffered = BytesBuilder(copy: false);
+    final writeClock = Stopwatch()..start();
+    final progressClock = Stopwatch()..start();
+    int? lastReportedBytes;
+    const writeBatchBytes = 256 * 1024;
+    const progressInterval = Duration(milliseconds: 125);
 
     Future<void> openOutput() async {
       if (output != null) {
@@ -626,25 +722,63 @@ class _HttpAudioTransferRun {
             kind: HttpAudioTransferFailureKind.invalidRange,
           );
         }
+      } else {
+        // A crash after truncation must not leave the old validator attached
+        // to the replacement entity's prefix.
+        await _deleteValidatorIfPresent();
       }
       output = await partFile.open(
         mode: plan.append ? FileMode.append : FileMode.write,
       );
     }
 
-    Future<void> writeChunk(List<int> chunk) async {
-      await output!.writeFrom(chunk);
-      if (!validatorCommitted) {
-        await _commitValidatorForPartial(validator);
-        validatorCommitted = true;
+    void reportWritten({bool force = false}) {
+      final total = plan.startingBytes + writtenBytes;
+      if (lastReportedBytes == total ||
+          (!force && progressClock.elapsed < progressInterval)) {
+        return;
       }
-      writtenBytes += chunk.length;
       _reportProgress(
-        transferredBytes: plan.startingBytes + writtenBytes,
+        transferredBytes: total,
         totalBytes: plan.totalBytes,
         attempt: attempt,
         resumed: _resumed,
       );
+      lastReportedBytes = total;
+      progressClock.reset();
+    }
+
+    Future<void> flushBuffered({bool forceProgress = false}) async {
+      if (buffered.isNotEmpty) {
+        final chunk = buffered.takeBytes();
+        await output!.writeFrom(chunk);
+        final firstWrite = !validatorCommitted;
+        if (firstWrite) {
+          await _commitValidatorForPartial(validator);
+          validatorCommitted = true;
+          _restartRequired = false;
+        }
+        writtenBytes += chunk.length;
+        if (validator != null) {
+          _confirmedBytes = math.max(
+            _confirmedBytes,
+            plan.startingBytes + writtenBytes,
+          );
+        }
+        writeClock.reset();
+        reportWritten(force: firstWrite || forceProgress);
+      } else if (forceProgress && writtenBytes > 0) {
+        reportWritten(force: true);
+      }
+    }
+
+    Future<void> writeChunk(List<int> chunk) async {
+      buffered.add(chunk);
+      if (!validatorCommitted ||
+          buffered.length >= writeBatchBytes ||
+          writeClock.elapsed >= progressInterval) {
+        await flushBuffered();
+      }
     }
 
     if (!sniffPayload) {
@@ -732,10 +866,21 @@ class _HttpAudioTransferRun {
         }
       }
 
+      await flushBuffered(forceProgress: true);
       await output!.flush();
       await output!.close();
       outputClosed = true;
       return receivedBytes;
+    } catch (error) {
+      // Preserve bytes already received on a transient network interruption.
+      // Never append buffered bytes from a rejected response or after cancel.
+      if (!_hasTerminalFailure &&
+          output != null &&
+          buffered.isNotEmpty &&
+          _asRetryableFailure(error) != null) {
+        await flushBuffered(forceProgress: true);
+      }
+      rethrow;
     } finally {
       if (output != null && !outputClosed) {
         await output!.close();
@@ -751,6 +896,10 @@ class _HttpAudioTransferRun {
   }
 
   Future<int> _resumeOffset() async {
+    if (_restartRequired) {
+      _entityValidator = null;
+      return 0;
+    }
     final length = await _partialLength();
     if (length == 0) {
       _entityValidator = null;
@@ -808,6 +957,7 @@ class _HttpAudioTransferRun {
     }
     final validator = _EntityValidator.tryParse(
       await validatorFile.readAsString(),
+      resourceFingerprint: _resourceFingerprint,
     );
     if (validator == null) {
       await validatorFile.delete();
@@ -820,7 +970,10 @@ class _HttpAudioTransferRun {
       await _deleteValidatorIfPresent();
       return;
     }
-    await validatorFile.writeAsString(validator.serialize(), flush: true);
+    await validatorFile.writeAsString(
+      validator.serialize(resourceFingerprint: _resourceFingerprint),
+      flush: true,
+    );
   }
 
   Future<void> _deleteValidatorIfPresent() async {
@@ -871,19 +1024,53 @@ class _HttpAudioTransferRun {
     return requested < owner.totalTimeout ? requested : owner.totalTimeout;
   }
 
-  Future<void> _waitBeforeRetry(int failedAttempt) async {
-    if (owner.retryDelay == Duration.zero) {
+  Future<void> _waitBeforeRetry(
+    int failedAttempt, {
+    Duration? retryAfter,
+  }) async {
+    final exponent = (failedAttempt - 1).clamp(0, 4).toInt();
+    final multiplier = 1 << exponent;
+    final backoff = owner.retryDelay * multiplier;
+    final delay = retryAfter != null && retryAfter > backoff
+        ? retryAfter
+        : backoff;
+    if (delay == Duration.zero) {
       _throwIfTerminal();
       return;
     }
-    final exponent = (failedAttempt - 1).clamp(0, 4).toInt();
-    final multiplier = 1 << exponent;
-    final delay = owner.retryDelay * multiplier;
-    await Future.any<void>(<Future<void>>[
-      Future<void>.delayed(delay),
-      _terminalAbort.future,
-    ]);
+    final retry = Completer<void>();
+    final timer = Timer(delay, retry.complete);
+    try {
+      await Future.any<void>(<Future<void>>[
+        retry.future,
+        _terminalAbort.future,
+      ]);
+    } finally {
+      timer.cancel();
+    }
     _throwIfTerminal();
+  }
+
+  Duration? _retryAfter(HttpHeaders headers) {
+    final value = headers.value(HttpHeaders.retryAfterHeader)?.trim();
+    if (value == null || value.isEmpty) return null;
+    final seconds = int.tryParse(value);
+    final Duration wait;
+    if (seconds != null) {
+      if (seconds < 0) return null;
+      // A long server-requested delay is still interrupted by the deadline.
+      wait = seconds > owner.totalTimeout.inSeconds
+          ? owner.totalTimeout
+          : Duration(seconds: seconds);
+    } else {
+      try {
+        wait = HttpDate.parse(value).difference(DateTime.now());
+      } on Object {
+        return null;
+      }
+    }
+    if (wait <= Duration.zero) return null;
+    return wait < owner.totalTimeout ? wait : owner.totalTimeout;
   }
 
   _RetryableTransferFailure? _asRetryableFailure(Object error) {
@@ -1046,6 +1233,7 @@ class _ResponsePlan {
     HttpClientResponse response, {
     required int requestedOffset,
     required _RequestedAudioRange? requestedRange,
+    required int? expectedContentLength,
   }) {
     if (response.statusCode == HttpStatus.ok) {
       final length = response.contentLength < 0 ? null : response.contentLength;
@@ -1089,10 +1277,18 @@ class _ResponsePlan {
           append: false,
         );
       }
+      if (length != null &&
+          expectedContentLength != null &&
+          length != expectedContentLength) {
+        throw const HttpAudioTransferException(
+          'The audio server returned an unexpected entity length.',
+          kind: HttpAudioTransferFailureKind.invalidRange,
+        );
+      }
       return _ResponsePlan(
         startingBytes: 0,
-        expectedResponseBytes: length,
-        totalBytes: length,
+        expectedResponseBytes: length ?? expectedContentLength,
+        totalBytes: length ?? expectedContentLength,
         append: false,
       );
     }
@@ -1122,6 +1318,13 @@ class _ResponsePlan {
             contentRange.total != requestedRange.total)) {
       throw const HttpAudioTransferException(
         'The media server returned a different byte range than requested.',
+        kind: HttpAudioTransferFailureKind.invalidRange,
+      );
+    }
+    if (expectedContentLength != null &&
+        contentRange.total != expectedContentLength) {
+      throw const HttpAudioTransferException(
+        'The media server changed the expected entity length.',
         kind: HttpAudioTransferFailureKind.invalidRange,
       );
     }
@@ -1242,24 +1445,35 @@ bool _isStrongEntityTag(String value) {
       );
 }
 
-_EntityValidator? _extractResponseValidator(HttpHeaders headers) {
+String _fingerprintUri(Uri uri) =>
+    sha256.convert(utf8.encode(uri.removeFragment().toString())).toString();
+
+_EntityValidator? _extractResponseValidator(
+  HttpHeaders headers,
+  String responseFingerprint,
+) {
   final etag = headers.value(HttpHeaders.etagHeader)?.trim();
   if (etag != null && _isStrongEntityTag(etag)) {
-    return _EntityValidator(_ValidatorKind.etag, etag);
+    return _EntityValidator(_ValidatorKind.etag, etag, responseFingerprint);
   }
   final lastModified = headers.value(HttpHeaders.lastModifiedHeader)?.trim();
   return lastModified == null || lastModified.isEmpty
       ? null
-      : _EntityValidator(_ValidatorKind.lastModified, lastModified);
+      : _EntityValidator(
+          _ValidatorKind.lastModified,
+          lastModified,
+          responseFingerprint,
+        );
 }
 
 enum _ValidatorKind { etag, lastModified }
 
 class _EntityValidator {
-  const _EntityValidator(this.kind, this.value);
+  const _EntityValidator(this.kind, this.value, this.responseFingerprint);
 
   final _ValidatorKind kind;
   final String value;
+  final String responseFingerprint;
 
   bool matches(HttpHeaders headers) {
     final headerName = switch (kind) {
@@ -1270,24 +1484,32 @@ class _EntityValidator {
     return responseValue == null || responseValue == value;
   }
 
-  String serialize() => '${kind.name}\n$value';
+  String serialize({required String resourceFingerprint}) =>
+      '${kind.name}\n$value\n$resourceFingerprint\n$responseFingerprint';
 
-  static _EntityValidator? tryParse(String serialized) {
-    final separator = serialized.indexOf('\n');
-    if (separator <= 0 || separator == serialized.length - 1) {
+  static _EntityValidator? tryParse(
+    String serialized, {
+    required String resourceFingerprint,
+  }) {
+    final fields = serialized.split('\n');
+    if (fields.length != 4 ||
+        fields[2] != resourceFingerprint ||
+        !RegExp(r'^[a-f0-9]{64}$').hasMatch(fields[3])) {
       return null;
     }
-    final kindName = serialized.substring(0, separator);
-    final value = serialized.substring(separator + 1);
+    final [kindName, value, _, responseFingerprint] = fields;
     final kind = switch (kindName) {
       'etag' => _ValidatorKind.etag,
       'lastModified' => _ValidatorKind.lastModified,
       _ => null,
     };
-    if (kind == null || value.contains('\n') || value.contains('\r')) {
+    if (kind == null ||
+        value.isEmpty ||
+        value.contains('\r') ||
+        (kind == _ValidatorKind.etag && !_isStrongEntityTag(value))) {
       return null;
     }
-    return _EntityValidator(kind, value);
+    return _EntityValidator(kind, value, responseFingerprint);
   }
 }
 
@@ -1372,12 +1594,14 @@ class _RetryableTransferFailure implements Exception {
     required this.kind,
     this.statusCode,
     this.cause,
+    this.retryAfter,
   });
 
   final String message;
   final HttpAudioTransferFailureKind kind;
   final int? statusCode;
   final Object? cause;
+  final Duration? retryAfter;
 }
 
 bool _isRetryableHttpStatus(int statusCode) =>

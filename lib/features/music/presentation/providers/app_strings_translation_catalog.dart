@@ -1755,6 +1755,14 @@ const Map<String, List<String>> _appStringTranslations = <String, List<String>>{
     'オーディオをダウンロード',
     '下載音訊',
   ],
+  'Could not complete the FLAC download. Try again.': <String>[
+    'Não foi possível concluir o download em FLAC. Tente novamente.',
+    'Le téléchargement FLAC a échoué. Réessayez.',
+    'FLAC 다운로드를 완료하지 못했습니다. 다시 시도해 주세요.',
+    'FLAC 下载未完成。请重试。',
+    'FLAC のダウンロードを完了できませんでした。もう一度お試しください。',
+    'FLAC 下載未完成。請重試。',
+  ],
   'Cancel download': <String>[
     'Cancelar download',
     'Annuler le téléchargement',
@@ -3647,22 +3655,23 @@ const Map<String, List<String>> _appStringTranslations = <String, List<String>>{
     '推奨履歴',
     '推薦歷史',
   ],
-  'BStream learns from the songs you listen to in order to personalize Home.': <String>[
-    'BStream aprende com as músicas que você ouve para personalizar a página inicial.',
-    'BStream apprend à partir des chansons que vous écoutez afin de personnaliser la maison.',
-    'BStream은 홈을 개인화하기 위해 사용자가 듣는 노래를 학습합니다.',
-    'BStream 从您收听的歌曲中学习，以便对主页进行个性化设置。',
-    'BStreamは、ホームをカスタマイズするために、あなたが聞いた曲から学習します。',
-    'BStream 從您收聽的歌曲中學習，以便對主頁進行個性化設定。',
-  ],
-  'New plays will not be used to personalize Home.': <String>[
-    'Novas peças não será usado para personalizar a página inicial.',
-    'Nouvelles pièces ne sera pas utilisé pour personnaliser l\'accueil.',
-    '새로운 재생은 홈을 개인화하는 데 사용하지 마십시오.',
-    '新剧不会用于对主页进行个性化设置。',
-    '新しい再生は、ホームのカスタマイズには使用されません。',
-    '新劇不會用於對主頁進行個性化設定。',
-  ],
+  'Plays are saved on this device for your annual statistics and Home recommendations.':
+      <String>[
+        'As reproduções são salvas neste dispositivo para calcular suas estatísticas anuais e personalizar as recomendações da página inicial.',
+        'Les écoutes sont enregistrées sur cet appareil pour vos statistiques annuelles et vos recommandations sur l’accueil.',
+        '연간 통계와 홈 추천을 위해 이 기기에 재생 내역을 저장합니다.',
+        '播放记录会保存在此设备上，用于生成年度统计和首页推荐。',
+        '年間統計とホームのおすすめのために、再生履歴をこの端末に保存します。',
+        '播放紀錄會保存在此裝置上，用於生成年度統計和首頁推薦。',
+      ],
+  'Recording new plays for your statistics and recommendations is paused.': <String>[
+    'O registro de novas reproduções para suas estatísticas e recomendações está pausado.',
+    'L’enregistrement des nouvelles écoutes pour vos statistiques et recommandations est en pause.',
+    '통계와 추천을 위한 새 재생 기록이 일시 중지되었습니다.',
+    '用于统计和推荐的新播放记录已暂停。',
+    '統計とおすすめのための新しい再生履歴の記録を一時停止しています。',
+    '用於統計和推薦的新播放紀錄已暫停。',
+    ],
   'Clear history and recommendations': <String>[
     'Limpar histórico e recomendações',
     'Effacer l\'historique et les recommandations',
@@ -3671,14 +3680,13 @@ const Map<String, List<String>> _appStringTranslations = <String, List<String>>{
     '履歴と推奨事項を消去します',
     '清除歷史記錄和建議',
   ],
-  'Deletes local signals and the personalized cache without removing downloads, favorites, or playlists.':
+  'Deletes listening history, statistics for every year, and saved recommendations.':
       <String>[
         'Exclui sinais locais e o cache personalizado sem remover downloads, favoritos ou listas de reprodução.',
         'Supprime les signaux locaux et le cache personnalisé sans supprimer les téléchargements, les favoris ou les listes de lecture.',
         '다운로드, 즐겨찾기 또는 재생 목록을 제거하지 않고 지역 신호 및 개인화된 캐시를 삭제합니다.',
         '删除本地信号和个性化缓存，而不删除下载、收藏夹或播放列表。',
         'ダウンロード、お気に入り、またはプレイリストを削除せずに、ローカル信号と個人用キャッシュを削除します。',
-        '刪除本地訊號和個性化快取，而不刪除下載、收藏夾或播放列表。',
       ],
   'Clear history and recommendations?': <String>[
     'Limpar histórico e recomendações?',
@@ -3688,14 +3696,13 @@ const Map<String, List<String>> _appStringTranslations = <String, List<String>>{
     '履歴と推奨事項を消去しますか?',
     '清除歷史記錄和推薦？',
   ],
-  'BStream will forget what it learned from your listening. Downloads, favorites, and playlists will remain intact.':
+  'Listening history, statistics for every year, and saved recommendations will be deleted from this device.':
       <String>[
         'O BStream esquecerá o que aprendeu ao ouvir. Downloads, favoritos e listas de reprodução permanecerão intactos.',
         'BStream oubliera ce qu\'il a appris de votre écoute. Les téléchargements, les favoris et les listes de lecture resteront intacts.',
         'BStream은 귀하의 청취를 통해 배운 내용을 잊어버릴 것입니다. 다운로드, 즐겨찾기 및 재생 목록은 그대로 유지됩니다.',
         'BStream 会忘记它从您的聆听中学到的内容。下载、收藏夹和播放列表将保持不变。',
         'BStreamは、聞いて学んだことを忘れてしまいます。ダウンロード、お気に入り、プレイリストはそのまま残ります。',
-        'BStream 會忘記它從您的聆聽中學到的內容。下載、收藏夾和播放列表將保持不變。',
       ],
   'History and recommendations cleared.': <String>[
     'Histórico e recomendações apagados.',

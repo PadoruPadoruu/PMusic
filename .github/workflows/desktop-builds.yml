@@ -33,6 +33,15 @@ concurrency:
 
 env:
   FLUTTER_VERSION: "3.47.9"
+  FLUTTER_FRAMEWORK_REVISION: c197ca5199e9ee5661e865596c9c07294dfab51c
+  FLUTTER_ENGINE_REVISION: 89c39edfdfae2949f6806e4a315c0c08522238b7
+  FLUTTER_CUSTOM_ENGINE_TAG: v3.47.9-custom.1
+  FLUTTER_CUSTOM_ENGINE_COMMIT: 493313b446d90dc1ed8c35331d1f444ecdac09b0
+  FLUTTER_CUSTOM_ENGINE_ZIP_SHA256: 48d1a511c382314419a0ca475b60826541f28ce9fe5bdc183cf5577264370233
+  ANDROID_APPLICATION_ID: com.bstream.bstream_music
+  ANDROID_RELEASE_CERT_SHA256: 06158a12c60b7e0a15e98b965020065bc9881b84fa499af26e1d44ec14d78822
+  # Max code of the last distributed CI APK set (1.3.1+140).
+  ANDROID_PREVIOUS_VERSION_CODE: "4140"
 
 jobs:
   quality:
@@ -143,7 +152,7 @@ jobs:
   ios:
     name: iOS unsigned IPA
     needs: [metadata, quality]
-    runs-on: macos-26
+    runs-on: macos-26-intel
     timeout-minutes: 45
     env:
       APP_VERSION: ${{ needs.metadata.outputs.app_version }}
@@ -247,6 +256,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       app_version: ${{ steps.version.outputs.app_version }}
+      android_version_code: ${{ steps.version.outputs.android_version_code }}
 
     steps:
       - name: Checkout
@@ -263,6 +273,16 @@ jobs:
             exit 1
           fi
           app_version="${BASH_REMATCH[1]}"
+          build_number="${BASH_REMATCH[2]#+}"
+          if [[ ! "$build_number" =~ ^[0-9]+$ ]]; then
+            echo "An explicit numeric pubspec build number is required." >&2
+            exit 1
+          fi
+          # A shared code above the old Flutter per-ABI offsets permits updates
+          # from any older split or Universal ARM distribution.
+          android_version_code="$((10#$build_number + 4000))"
+          test "$android_version_code" -gt "$ANDROID_PREVIOUS_VERSION_CODE"
+          test "$android_version_code" -le 2100000000
 
           if [[ "$GITHUB_EVENT_NAME" == "push" && "${GITHUB_REF_TYPE:-}" == "tag" ]]; then
             expected_tag="v$app_version"
@@ -273,19 +293,20 @@ jobs:
           fi
 
           echo "app_version=$app_version" >> "$GITHUB_OUTPUT"
+          echo "android_version_code=$android_version_code" >> "$GITHUB_OUTPUT"
 
   android:
     name: Android release APKs
     needs: [metadata, quality]
+    permissions:
+      contents: read
+      actions: read
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 70
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     env:
       APP_VERSION: ${{ needs.metadata.outputs.app_version }}
-      BSTREAM_ANDROID_KEYSTORE_BASE64: ${{ secrets.BSTREAM_ANDROID_KEYSTORE_BASE64 }}
-      BSTREAM_ANDROID_STORE_PASSWORD: ${{ secrets.BSTREAM_ANDROID_STORE_PASSWORD }}
-      BSTREAM_ANDROID_KEY_ALIAS: ${{ secrets.BSTREAM_ANDROID_KEY_ALIAS }}
-      BSTREAM_ANDROID_KEY_PASSWORD: ${{ secrets.BSTREAM_ANDROID_KEY_PASSWORD }}
+      ANDROID_VERSION_CODE: ${{ needs.metadata.outputs.android_version_code }}
 
     steps:
       - name: Checkout
@@ -305,7 +326,99 @@ jobs:
           channel: stable
           cache: true
 
+      - name: Download and verify the pinned custom Android engine
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(cat "$FLUTTER_ROOT/bin/internal/engine.version")" = "$FLUTTER_ENGINE_REVISION"
+          test "$(git -C "$FLUTTER_ROOT" rev-parse HEAD)" = "$FLUTTER_FRAMEWORK_REVISION"
+          flutter --version --machine > "$RUNNER_TEMP/flutter-sdk-identity.json"
+          release="$RUNNER_TEMP/flutter-custom-android-release"
+          archive="$RUNNER_TEMP/flutter-custom-android-release.zip"
+          curl --fail --location --retry 3 \
+            "https://github.com/BryamContreras/flutter/releases/download/$FLUTTER_CUSTOM_ENGINE_TAG/flutter-3.47.9-custom.1-android-release.zip" \
+            --output "$archive"
+          echo "$FLUTTER_CUSTOM_ENGINE_ZIP_SHA256  $archive" | sha256sum --check
+          mkdir "$release"
+          unzip -q "$archive" -d "$release"
+          (cd "$release" && sha256sum --check SHA256SUMS)
+          python3 - "$release/build-manifest.json" "$RUNNER_TEMP/flutter-sdk-identity.json" <<'PY'
+          import json, os, sys
+          from pathlib import Path
+          m = json.loads(Path(sys.argv[1]).read_text())
+          sdk = json.loads(Path(sys.argv[2]).read_text())
+          assert m["release"] == os.environ["FLUTTER_CUSTOM_ENGINE_TAG"]
+          assert m["source"]["commit"] == os.environ["FLUTTER_CUSTOM_ENGINE_COMMIT"]
+          assert m["mode"] == "release"
+          assert set(m["abis"]) == {"armeabi-v7a", "arm64-v8a", "x86_64"}
+          assert m["sdk"]["frameworkRevision"] == sdk["frameworkRevision"] == os.environ["FLUTTER_FRAMEWORK_REVISION"]
+          assert m["sdk"]["engineRevision"] == sdk["engineRevision"] == os.environ["FLUTTER_ENGINE_REVISION"]
+          assert m["sdk"]["dartSdkVersion"] == sdk["dartSdkVersion"] == "3.13.7"
+          PY
+          # Opt in only in the Android application's own Gradle build.
+          echo "FLUTTER_CUSTOM_ANDROID_RELEASE=$release" >> "$GITHUB_ENV"
+
+      - name: Fetch previous signed distributions and verify trust anchor
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          previous="$RUNNER_TEMP/bstream-previous"
+          mkdir -p "$previous/anchor" "$previous/latest"
+          gh release download v1.2.9 --repo "$GITHUB_REPOSITORY" \
+            --pattern 'BStream-Music-1.2.9-Android-*.apk' --dir "$previous/anchor"
+          echo '7470603d5fbb51584aa4ba93f6fced1b16d099b318bc2b553ebec56c5dccd7df  BStream-Music-1.2.9-Android-arm64-v8a.apk' | \
+            (cd "$previous/anchor" && sha256sum --check)
+          latest="$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName --jq .tagName)"
+          if [[ "$latest" != v1.2.9 ]]; then
+            gh release download "$latest" --repo "$GITHUB_REPOSITORY" \
+              --pattern '*-Android-*.apk' --dir "$previous/latest"
+          fi
+          # Also compare the most recent already-distributed Actions APKs while
+          # their original artifacts are retained. The permanent floor above
+          # protects that code even after Actions expires their downloads.
+          mkdir -p "$previous/ci"
+          while read -r id sha name; do
+            if ! expired="$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$id" --jq .expired 2>"$RUNNER_TEMP/bstream-artifact-error")"; then
+              if grep -q 'HTTP 404' "$RUNNER_TEMP/bstream-artifact-error"; then
+                # Expired artifacts can disappear entirely.
+                continue
+              fi
+              cat "$RUNNER_TEMP/bstream-artifact-error" >&2
+              exit 1
+            fi
+            if [[ "$expired" == true ]]; then
+              continue
+            fi
+            mkdir "$previous/ci/$id"
+            gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$id/zip" > "$previous/ci/$id/$name"
+            echo "$sha  $name" | (cd "$previous/ci/$id" && sha256sum --check)
+          done <<'PREVIOUS_CI'
+          15043280078 003809f995c603378c67331bba7811c9a92680aea0d575b9843b147238066c59 BStream-Music-1.3.1-Android-arm64-v8a.apk
+          15043190165 a52318a687ffc1c6f6de2e6510e3a6eaa1399755869168ffc1efc749f4848f9e BStream-Music-1.3.1-Android-Universal-ARM.apk
+          15043115055 3a6b55bce93bdf94390d8c1f657ee61ba306ee72e0e61ff3c625fc36f8f8ffe8 BStream-Music-1.3.1-Android-armeabi-v7a.apk
+          15042421649 a3b7f077a34321fc48a3794aa2ed4bbb41714d4a2a112a30ccb0b7bd3ddc0e5e BStream-Music-1.3.1-Android-x86_64.apk
+          15656675663 39aae979641998bb0d0f1963ebd8217d7f01b52cf1fcf4fd486deb34a16a0dfa BStream-Music-1.3.1-Android-arm64-v8a.apk
+          15654884153 deff6d435e6a43821de57381dc56c8ffca637d86404762809ef319e3c01d34a6 BStream-Music-1.3.1-Android-Universal-ARM.apk
+          15654849179 a50927bb1517d64c36df151dcb56ec15c58898630b0af1938843aa862fde5c10 BStream-Music-1.3.1-Android-armeabi-v7a.apk
+          15654824176 11a0cb63fddf07b703dad21232759d292b57117484108686665f1554e8aa3bb3 BStream-Music-1.3.1-Android-x86_64.apk
+          PREVIOUS_CI
+          smoke_previous="$previous/ci/15654824176/BStream-Music-1.3.1-Android-x86_64.apk"
+          if [[ ! -f "$smoke_previous" ]]; then
+            smoke_previous="$previous/ci/15042421649/BStream-Music-1.3.1-Android-x86_64.apk"
+          fi
+          if [[ ! -f "$smoke_previous" ]]; then
+            smoke_previous="$previous/anchor/BStream-Music-1.2.9-Android-x86_64.apk"
+          fi
+          echo "ANDROID_UPGRADE_PREVIOUS=$smoke_previous" >> "$GITHUB_ENV"
+
       - name: Configure Android release signing
+        env:
+          BSTREAM_ANDROID_KEYSTORE_BASE64: ${{ secrets.BSTREAM_ANDROID_KEYSTORE_BASE64 }}
+          BSTREAM_ANDROID_STORE_PASSWORD: ${{ secrets.BSTREAM_ANDROID_STORE_PASSWORD }}
+          BSTREAM_ANDROID_KEY_ALIAS: ${{ secrets.BSTREAM_ANDROID_KEY_ALIAS }}
+          BSTREAM_ANDROID_KEY_PASSWORD: ${{ secrets.BSTREAM_ANDROID_KEY_PASSWORD }}
         shell: bash
         run: |
           set -euo pipefail
@@ -358,17 +471,23 @@ jobs:
 
       - name: Resolve dependencies
         run: |
-          flutter clean
           flutter pub get --enforce-lockfile
 
       - name: Build ARMv7, ARMv8, and x86_64 APKs
+        env:
+          BSTREAM_ANDROID_STORE_PASSWORD: ${{ secrets.BSTREAM_ANDROID_STORE_PASSWORD }}
+          BSTREAM_ANDROID_KEY_ALIAS: ${{ secrets.BSTREAM_ANDROID_KEY_ALIAS }}
+          BSTREAM_ANDROID_KEY_PASSWORD: ${{ secrets.BSTREAM_ANDROID_KEY_PASSWORD }}
         shell: bash
         run: |
           set -euo pipefail
           log="$RUNNER_TEMP/android-apk-build.log"
           for attempt in 1 2 3; do
             if flutter build apk --release --split-per-abi \
-              --target-platform android-arm,android-arm64,android-x64 2>&1 | tee "$log"; then
+              --target-platform android-arm,android-arm64,android-x64 \
+              --build-number "$ANDROID_VERSION_CODE" -Pforce-version-code-ignoring-abi=true \
+              -Pbstream-custom-engine-release="$FLUTTER_CUSTOM_ANDROID_RELEASE" \
+              2>&1 | tee "$log"; then
               exit 0
             fi
             if [[ "$attempt" == 3 ]] || ! grep -Eq 'SDK package NDK.*Error reading Zip content' "$log"; then
@@ -379,18 +498,21 @@ jobs:
           done
 
       - name: Build universal ARM APK
+        env:
+          BSTREAM_ANDROID_STORE_PASSWORD: ${{ secrets.BSTREAM_ANDROID_STORE_PASSWORD }}
+          BSTREAM_ANDROID_KEY_ALIAS: ${{ secrets.BSTREAM_ANDROID_KEY_ALIAS }}
+          BSTREAM_ANDROID_KEY_PASSWORD: ${{ secrets.BSTREAM_ANDROID_KEY_PASSWORD }}
         shell: bash
         run: |
           set -euo pipefail
-          aapt2="$(find "$ANDROID_HOME/build-tools" -type f -name aapt2 | sort -V | tail -n 1)"
-          test -x "$aapt2"
-          arm64="build/app/outputs/flutter-apk/app-arm64-v8a-release.apk"
-          # Match the highest ARM version code so users can upgrade from either split APK.
-          version_code="$("$aapt2" dump badging "$arm64" |
-            sed -nE "s/^package: .* versionCode='([0-9]+)'.*/\1/p")"
-          test -n "$version_code"
           flutter build apk --release --target-platform android-arm,android-arm64 \
-            --build-number "$version_code" -Pdisable-abi-filtering=true -Pbstream-arm-only=true
+            --build-number "$ANDROID_VERSION_CODE" -Pdisable-abi-filtering=true -Pbstream-arm-only=true \
+            -Pbstream-custom-engine-release="$FLUTTER_CUSTOM_ANDROID_RELEASE"
+
+      - name: Remove temporary signing material
+        if: always()
+        shell: bash
+        run: rm -f "$RUNNER_TEMP/bstream-upload-keystore.jks"
 
       - name: Verify and name Android APKs
         shell: bash
@@ -476,6 +598,74 @@ jobs:
           cp "$arm64" "dist/BStream-Music-$APP_VERSION-Android-arm64-v8a.apk"
           cp "$x64" "dist/BStream-Music-$APP_VERSION-Android-x86_64.apk"
           cp "$universal_arm" "dist/BStream-Music-$APP_VERSION-Android-Universal-ARM.apk"
+
+      - name: Verify signing continuity, version codes and native engines
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m unittest discover -s tool/impeller -p test_verify_release_apk.py -v
+          apksigner="$(find "$ANDROID_HOME/build-tools" -type f -name apksigner | sort -V | tail -n 1)"
+          aapt2="$(find "$ANDROID_HOME/build-tools" -type f -name aapt2 | sort -V | tail -n 1)"
+          zipalign="$(find "$ANDROID_HOME/build-tools" -type f -name zipalign | sort -V | tail -n 1)"
+          for apk in dist/BStream-Music-"$APP_VERSION"-Android-*.apk; do
+            "$zipalign" -c -P 16 4 "$apk"
+          done
+          mapfile -t previous < <(find "$RUNNER_TEMP/bstream-previous" -type f -name '*.apk' | sort)
+          test "${#previous[@]}" -ge 3
+          version="1.0.0-$FLUTTER_ENGINE_REVISION-custom.1"
+          maven="$FLUTTER_CUSTOM_ANDROID_RELEASE/maven/io/flutter"
+          arm32_engine="$maven/armeabi_v7a_release/$version/armeabi_v7a_release-$version.jar"
+          arm64_engine="$maven/arm64_v8a_release/$version/arm64_v8a_release-$version.jar"
+          x64_engine="$maven/x86_64_release/$version/x86_64_release-$version.jar"
+          mkdir -p dist/android-verification
+          verify() {
+            local name="$1"
+            shift
+            python3 tool/impeller/verify_release_apk.py \
+              --candidate "dist/BStream-Music-$APP_VERSION-Android-$name.apk" \
+              --previous "${previous[@]}" --aapt2 "$aapt2" --apksigner "$apksigner" \
+              --expected-package "$ANDROID_APPLICATION_ID" \
+              --expected-cert-sha256 "$ANDROID_RELEASE_CERT_SHA256" \
+              --minimum-previous-version-code "$ANDROID_PREVIOUS_VERSION_CODE" \
+              --expected-version-code "$ANDROID_VERSION_CODE" --expected-version-name "$APP_VERSION" \
+              --expected-impeller-backend auto \
+              --output "dist/android-verification/$name.json" "$@"
+          }
+          verify armeabi-v7a --abis armeabi-v7a --engine-jar "armeabi-v7a=$arm32_engine"
+          verify arm64-v8a --abis arm64-v8a --engine-jar "arm64-v8a=$arm64_engine"
+          verify x86_64 --abis x86_64 --engine-jar "x86_64=$x64_engine"
+          verify Universal-ARM --abis armeabi-v7a arm64-v8a \
+            --engine-jar "armeabi-v7a=$arm32_engine" --engine-jar "arm64-v8a=$arm64_engine"
+          cp "$FLUTTER_CUSTOM_ANDROID_RELEASE/build-manifest.json" dist/android-verification/engine.json
+          # Unchanged certificate and exact engine bytes are required before any
+          # APK upload step can run.
+
+      - name: Enable KVM for isolated upgrade test
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+
+      - name: Verify update without uninstalling or clearing data
+        uses: ReactiveCircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2.38.0
+        with:
+          api-level: 35
+          target: google_apis
+          arch: x86_64
+          profile: pixel_7
+          disable-animations: true
+          emulator-options: >-
+            -no-snapshot-save -no-window -gpu swiftshader_indirect
+            -noaudio -no-boot-anim -camera-back none
+          script: ANDROID_SERIAL=emulator-5554 bash tool/impeller/verify_android_upgrade.sh "$ANDROID_UPGRADE_PREVIOUS" "dist/BStream-Music-$APP_VERSION-Android-x86_64.apk" "$ANDROID_VERSION_CODE"
+
+      - name: Upload Android compatibility receipts
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: android-release-verification
+          path: dist/android-verification/
+          if-no-files-found: error
+          retention-days: 30
 
       - name: Enforce Android artifact size budgets
         run: |

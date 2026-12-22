@@ -12,6 +12,82 @@ import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
 void main() {
   test(
+    'download candidate queries avoid materializing unrelated library rows',
+    () async {
+      sqfliteFfiInit();
+      final directory = await Directory.systemTemp.createTemp(
+        'bstream-download-candidates-',
+      );
+      final service = _TestLocalDatabaseService(
+        p.join(directory.path, 'library.db'),
+      );
+      addTearDown(() async {
+        await service.close();
+        await directory.delete(recursive: true);
+      });
+      const videoId = 'aBcdefGhiJ_';
+      Future<void> save(String id, String? sourceUrl, {String? sourceId}) =>
+          service.saveLocalTrack(
+            LocalTrack(
+              id: id,
+              title: 'Track $id',
+              artist: 'Artist',
+              filePath: p.join(directory.path, '$id.flac'),
+              addedAt: DateTime.utc(2026),
+              sourceUrl: sourceUrl,
+              sourceId: sourceId,
+            ),
+          );
+      for (var index = 0; index < 200; index++) {
+        final otherId = index.toString().padLeft(11, '0');
+        await save(
+          'other-$index',
+          'https://music.youtube.com/watch?v=$otherId',
+          sourceId: otherId,
+        );
+      }
+      await save('watch', 'https://www.youtube.com/watch?v=$videoId');
+      await save('short-link', 'https://youtu.be/$videoId?t=9');
+      await save('live', 'https://youtube.com/live/$videoId');
+      await save('escaped', 'https://music.youtube.com/watch?v=%61BcdefGhiJ_');
+      await save(
+        'indexed-id',
+        'https://custom.example/download',
+        sourceId: videoId,
+      );
+      await save('legacy-null', null);
+      await save('legacy-blank', '\t\u00a0');
+      final all = await service.getLocalTracks();
+      expect(all, hasLength(207));
+      final orderedIds = all
+          .map((entry) => entry.id)
+          .toList()
+          .reversed
+          .toList();
+      await service.reorderLocalTracks(orderedIds);
+      final eligible = {
+        'watch',
+        'short-link',
+        'live',
+        'escaped',
+        'indexed-id',
+        'legacy-null',
+        'legacy-blank',
+      };
+      final candidates = await service.getYouTubeDownloadCandidates(videoId);
+      expect(
+        candidates.map((entry) => entry.id),
+        orderedIds.where(eligible.contains),
+      );
+      expect(candidates.length, 7);
+      expect(
+        await service.getYouTubeDownloadCandidates('invalid'),
+        hasLength(all.length),
+      );
+    },
+  );
+
+  test(
     'v10 downloads and backups gain optional audio format losslessly',
     () async {
       sqfliteFfiInit();
@@ -137,7 +213,7 @@ void main() {
     final database = await service.database;
     final versionRows = await database.rawQuery('PRAGMA user_version');
     expect(versionRows.single['user_version'], AppConstants.databaseVersion);
-    expect(AppConstants.databaseVersion, 11);
+    expect(AppConstants.databaseVersion, 13);
 
     final tableInfo = await database.rawQuery(
       'PRAGMA table_info(local_tracks)',
@@ -177,6 +253,8 @@ void main() {
       artist: 'Artist One, Artist Two',
       artists: const ['Artist One', 'Artist Two'],
       album: 'InnerTube album',
+      albumBrowseId: 'MPREtestalbum',
+      releaseYear: 2024,
       filePath: p.join(directory.path, 'new-track.m4a'),
       addedAt: DateTime.utc(2026, 8, 13),
       sourceUrl: 'https://www.youtube.com/watch?v=abcdefghijk',
@@ -207,6 +285,20 @@ void main() {
     );
     final savedRow = savedRows.single;
     expect(savedRow['album'], 'InnerTube album');
+    expect(savedRow['album_browse_id'], 'MPREtestalbum');
+    expect(savedRow['release_year'], 2024);
+    final savedTrack = (await service.getLocalTracks()).firstWhere(
+      (track) => track.id == downloadedTrack.id,
+    );
+    expect(savedTrack.albumBrowseId, 'MPREtestalbum');
+    expect(savedTrack.releaseYear, 2024);
+    await service.linkCatalogDownload(
+      videoId: 'abcdefghijk',
+      localTrackId: downloadedTrack.id,
+    );
+    final catalog = await service.resolveCatalogTrack(videoId: 'abcdefghijk');
+    expect(catalog?.albumBrowseId, 'MPREtestalbum');
+    expect(catalog?.releaseYear, 2024);
     expect(jsonDecode(savedRow['artists_json']! as String), const [
       'Artist One',
       'Artist Two',

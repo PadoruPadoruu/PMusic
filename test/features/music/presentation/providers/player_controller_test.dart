@@ -4,6 +4,7 @@ import 'dart:io';
 import 'package:bstream_music/core/errors/app_exception.dart';
 import 'package:bstream_music/features/music/domain/entities/catalog_playlist.dart';
 import 'package:bstream_music/features/music/domain/entities/catalog_track.dart';
+import 'package:bstream_music/features/music/domain/entities/device_audio_track.dart';
 import 'package:bstream_music/features/music/domain/entities/local_track.dart';
 import 'package:bstream_music/features/music/domain/entities/download_options.dart';
 import 'package:bstream_music/features/music/domain/entities/download_result.dart';
@@ -20,6 +21,7 @@ import 'package:bstream_music/services/downloader/fallback_audio_resolver.dart';
 import 'package:bstream_music/services/media_session/desktop_media_session.dart';
 import 'package:bstream_music/services/player/player_service.dart';
 import 'package:bstream_music/services/player/playback_session_store.dart';
+import 'package:bstream_music/services/recommendations/recommendation_storage_models.dart';
 import 'package:bstream_music/services/storage/local_database_service.dart';
 import 'package:bstream_music/services/storage/local_library_reconciler.dart';
 import 'package:flutter/material.dart';
@@ -2896,6 +2898,87 @@ void main() {
   });
 
   test(
+    'external stream reconnect resumes the same FLAC at its last position',
+    () async {
+      final player = _FakePlayerService();
+      final delay = _ControlledRetryDelay();
+      final resolver = _SequencedAudioResolver([
+        const AudioStreamResolution(
+          source: AudioStreamSource.audioExtension,
+          streamUrl: 'https://media.example/lossless.flac',
+          streamExtension: 'flac',
+          codec: 'flac',
+          bitDepth: 24,
+          sampleRate: 96000,
+          channels: 2,
+        ),
+      ]);
+      final container = _container(
+        player,
+        audioResolver: resolver,
+        retryDelay: delay.call,
+      );
+      addTearDown(container.dispose);
+      final track = _unresolvedRemoteTrack(
+        'flac-reconnect',
+      ).copyWith(duration: const Duration(minutes: 4));
+      await container.read(playerControllerProvider.future);
+      final controller = container.read(playerControllerProvider.notifier);
+      await controller.playRemote(track);
+      expect(
+        player.playedRemote.single.streamSource,
+        AudioStreamSource.audioExtension.name,
+      );
+
+      const position = Duration(seconds: 54);
+      player.emit(
+        player.currentSnapshot.copyWith(
+          status: PlayerStatus.failed,
+          position: position,
+          errorMessage: 'Connection reset',
+        ),
+      );
+      await _waitUntil(() => delay.durations.length == 1);
+      expect(
+        container.read(playerControllerProvider).value?.position,
+        position,
+      );
+      delay.releaseNext();
+      await _waitUntil(() => player.playedRemote.length == 2);
+      expect(
+        player.playedRemote.last.streamUrl,
+        player.playedRemote.first.streamUrl,
+      );
+      expect(player.playedRemote.last.streamBitDepth, 24);
+      expect(player.initialPositions.last, position);
+      expect(resolver.resolveCalls, 1);
+
+      await _flushCompletion();
+      const laterPosition = Duration(seconds: 70);
+      player.emit(
+        player.currentSnapshot.copyWith(
+          status: PlayerStatus.failed,
+          position: laterPosition,
+          errorMessage: 'Connection timed out',
+        ),
+      );
+      await _waitUntil(() => delay.durations.length == 2);
+      await controller.pause();
+      delay.releaseNext();
+      await _flushCompletion();
+      expect(player.playedRemote, hasLength(2));
+      expect(
+        container.read(playerControllerProvider).value?.status,
+        PlayerStatus.paused,
+      );
+      expect(
+        container.read(playerControllerProvider).value?.position,
+        laterPosition,
+      );
+    },
+  );
+
+  test(
     'remote playback retries the complete resolver chain twice and then succeeds',
     () async {
       final player = _FakePlayerService();
@@ -5298,6 +5381,53 @@ void main() {
   });
 
   test(
+    'manual next records the paused short listen as a skip without marking it played',
+    () async {
+      final player = _FakePlayerService();
+      final repository = _FakeLibraryRepository();
+      final container = _container(player, repository: repository);
+      addTearDown(container.dispose);
+      await container.read(playerControllerProvider.future);
+      final controller = container.read(playerControllerProvider.notifier);
+      final first = _track(1).copyWith(
+        duration: const Duration(minutes: 4),
+        album: 'Album',
+        albumBrowseId: 'MPREb_album',
+        releaseYear: 2009,
+      );
+      final second = _track(2).copyWith(duration: const Duration(minutes: 4));
+      await controller.playLocal(first, queue: [first, second]);
+      await _waitUntil(
+        () =>
+            container.read(playerControllerProvider).value?.status ==
+            PlayerStatus.playing,
+      );
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+      await controller.pause();
+      await controller.flushPlaybackHistory();
+      final sink =
+          container.read(playbackHistorySinkProvider)
+              as _FakePlaybackHistorySink;
+      final checkpoint = sink.writes.last.event;
+      expect(checkpoint.trackId, first.id);
+      expect(checkpoint.qualified, isFalse);
+      expect(checkpoint.skipped, isFalse);
+      await controller.playNext();
+      await controller.flushPlaybackHistory();
+      final skipped = sink.writes
+          .where((write) => write.event.skipped)
+          .single
+          .event;
+      expect(skipped.sessionId, checkpoint.sessionId);
+      expect(skipped.listenedMs, checkpoint.listenedMs);
+      expect(skipped.albumBrowseId, 'MPREb_album');
+      expect(skipped.releaseYear, 2009);
+      expect(skipped.sessionEnded, isTrue);
+      expect(repository.playMarks, isEmpty);
+    },
+  );
+
+  test(
     'qualified playback refreshes personalized Home without reloading generic YouTube Home',
     () async {
       final player = _FakePlayerService();
@@ -5503,6 +5633,39 @@ void main() {
 
       expect(repository.playMarks, isEmpty);
       expect(container.read(playbackQueueProvider).currentIndex, 0);
+    },
+  );
+
+  test(
+    'device-library listening keeps tagged genre and omits the unknown artist',
+    () async {
+      final player = _FakePlayerService();
+      final repository = _FakeLibraryRepository();
+      final container = _container(player, repository: repository);
+      addTearDown(container.dispose);
+      await container.read(playerControllerProvider.future);
+      final track = const DeviceAudioTrack(
+        id: 'device:1',
+        uri: 'file:///music/song.mp3',
+        title: 'Song',
+        genre: 'Jazz',
+        folderId: 'music',
+        folderName: 'Music',
+        duration: Duration(milliseconds: 100),
+      ).toTransientLocalTrack(unknownArtist: 'Artista desconocido');
+      await container
+          .read(playerControllerProvider.notifier)
+          .playLocal(track, queue: [track]);
+      final sink =
+          container.read(playbackHistorySinkProvider)
+              as _FakePlaybackHistorySink;
+      await _waitUntil(() => sink.writes.isNotEmpty);
+      final write = sink.writes.first;
+      expect(write.event.source, PlaybackEventSource.external);
+      expect(write.event.genre, 'Jazz');
+      expect(write.event.artists, isEmpty);
+      expect(write.track.localTrackId, isNull);
+      expect(repository.playMarks, isEmpty);
     },
   );
 

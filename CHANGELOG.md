@@ -28,7 +28,126 @@
 - Update existing downloaded files from their saved library metadata through
   the downloaded-songs menu, without new network requests.
 
-## 1.3.1+131 — 2026-11-12
+## 1.3.1+141 — 2026-12-05
+
+### Fixed
+
+- Restore native adaptive UI frame scheduling, without the 90 FPS ceiling
+  or Android refresh-rate vote that reduced fluidity on 120 Hz displays.
+  Keep the existing decorative animation limits, automatic graphics-backend
+  selection, and custom release engine unchanged.
+- Use Android versionCode 4141 for in-place updates.
+
+## 1.3.1+140 — 2026-12-05
+
+### Improved
+
+- Keep the UI frame rate adaptive with a ceiling of 90 FPS, preserving
+  existing lower animation limits and the custom Flutter engine's default
+  compatible graphics-backend selection.
+- Open the installed audio-source editor from its card, keeping activation
+  on the separate switch and making edit/removal accessible.
+- Resolve independently verified FLAC downloads without a redundant
+  YouTube media lookup; overlap up to two independent native source lookups
+  for automatic streaming comparisons and avoid redundant standby seeks.
+- Batch large playlist queue publications and cancellations, cache shared
+  artwork, and narrow duplicate lookups in SQLite to reduce work during
+  bulk downloads while keeping ordinary playlist transfers serial.
+- Add local Android integration benchmarks for large queues and WioLand
+  latency. Use Android versionCode 4140 for in-place updates.
+
+## 1.3.1+139 — 2026-12-05
+
+### Added
+
+- Native WioLand catalog support for Wiochord Lossless, Dial Monochrome,
+  PencariMusic and Internet Archive. The aggregate compares enabled members
+  without duplicate requests, and individual providers remain selectable for
+  streaming and downloads.
+- Resolve Internet Archive recordings from matching public file metadata,
+  not the first file in an item. Verify true FLAC precision and duration on
+  all providers, with bounded lookup deadlines and safe failover.
+- Preserve existing preferences and disabled sources when reimporting a
+  catalog, including Monochrome endpoints previously saved with a slash.
+- Use Android versionCode 4139 for in-place updates.
+
+## 1.3.1+138 — 2026-12-04
+
+### Improved
+
+- Download external FLAC entities with a continuous HTTP transfer rather than
+  mandatory 4 MiB requests; retain validated range resumption, duration and
+  precision checks, retry budgets, and atomic file publication.
+- Batch disk writes and limit intermediate download progress events to eight
+  per second, while reporting first bytes, retries and completion promptly.
+- Reuse recent verified FLAC sources across streaming and downloads, prefer
+  regular prefix probes for Monochrome-compatible extensions and shorten the
+  fallback window for other stalled range probes.
+- Reduce ordinary Android playback/rebuffer startup targets to two/three
+  seconds, keeping the existing five-second lookahead for skip-silence.
+- Use Android versionCode 4138 for in-place updates.
+
+## 1.3.1+137 — 2026-12-04
+
+### Fixed
+
+- Recognize explicitly empty YouTube Music Liked Music responses without
+  generating likes, unlikes or ordinary playlist edits; keep unknown responses
+  non-destructive and expose safe schema diagnostics.
+- Give ordinary public playlists an independent 5,000-row safety bound and
+  follow scoped continuations instead of stopping after the first 100 songs.
+  Incomplete reads remain visibly incomplete and cannot be bulk-imported as a
+  complete collection.
+- Use Android versionCode 4137 for in-place updates.
+
+## 1.3.1+136 — 2026-12-04
+
+### Fixed
+
+- Recognize the authenticated YouTube Music library's new-playlist control
+  instead of treating it as an incomplete playlist record, allowing initial
+  bidirectional playlist synchronization to proceed safely.
+- Keep the latest sync status visible in the account dialog, report verified
+  uploads and imports, and distinguish deferred/incomplete sync from a lack
+  of conflicts.
+- Use Android versionCode 4136 for in-place updates.
+
+## 1.3.1+135 — 2026-12-04
+
+### Changed
+
+- Match the playback quality label to the song title color in all player
+  styles, and gently pulse the label while audio quality is being upgraded.
+- Support verified 16-bit and 24-bit FLAC from audio add-ons, preferring the
+  highest available recording quality.
+- Improve recovery of external audio streams and downloads on slow or
+  intermittent connections, including safe retries, continuation of partial
+  downloads and playback from the last position.
+- Use Android versionCode 4135 for in-place updates.
+
+## 1.3.1+134 — 2026-12-04
+
+### Added
+
+- Store annual listening history, including qualified plays, listening time,
+  manual skips, track and artist metadata, album, source and release year when
+  available, with no statistics screen and no retention cap on the annual
+  history.
+
+### Changed
+
+- Raise the animated lyrics gradient to 30 FPS.
+- Use Android versionCode 4134 for in-place updates.
+
+## 1.3.1+133 ? 2026-12-04
+
+### Changed
+
+- Android Release builds use the pinned Flutter 3.47.9-custom.1 engine for
+  ARMv7, ARM64 and x86_64, preferring Impeller OpenGL ES with engine fallback.
+- Preserve Android signing identity and use versionCode 4133 for in-place updates.
+
+## 1.3.1+132 — 2026-11-12
 
 ### Added
 

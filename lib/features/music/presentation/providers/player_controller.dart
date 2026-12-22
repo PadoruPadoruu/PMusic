@@ -123,6 +123,8 @@ class PlayerController extends AsyncNotifier<PlayerSnapshot> {
   TrackInfo? _previousRemoteTrackForCache;
   PlayerSnapshot? _pendingRemoteSnapshot;
   QualifiedPlaybackHistoryTracker? _playbackHistoryTracker;
+  Object? _historyMetadataKey;
+  PlaybackHistoryTrack? _historyMetadata;
   LocalDatabaseShutdownRegistration? _playbackHistoryShutdownRegistration;
   bool _recommendationHistorySuspended = false;
   final RemotePrefetchCoordinator _remotePrefetch;
@@ -225,7 +227,9 @@ class PlayerController extends AsyncNotifier<PlayerSnapshot> {
     final historyTracker = QualifiedPlaybackHistoryTracker(
       onWrite: (write) async {
         await historySink.persist(write);
-        if (!_disposed && write.isInitialQualification) {
+        if (!_disposed &&
+            write.isInitialQualification &&
+            write.event.source != PlaybackEventSource.external) {
           ref
             ..invalidate(historyProvider)
             ..invalidate(homeRecommendationsProvider);
@@ -394,6 +398,10 @@ class PlayerController extends AsyncNotifier<PlayerSnapshot> {
         _observePlaybackHistory(decorated);
         state = AsyncData(decorated);
         _maybeStartAudioQualityUpgrade(decorated, snapshot);
+      } else {
+        _observePlaybackHistory(
+          decorated.copyWith(status: PlayerStatus.loading),
+        );
       }
       if (queueIndexChanged && decorated.isRemote) {
         _remotePrefetch.invalidate();
@@ -975,6 +983,7 @@ class PlayerController extends AsyncNotifier<PlayerSnapshot> {
     final requestId = ++_playRequestId;
     _explicitlyStopped = true;
     _resumeNeedsReload = true;
+    _resumePlaybackPosition = current.position;
     _pendingRemoteSnapshot = null;
     _changingLocalTrackRequestId = null;
     _remoteRetry.resetLoadAndFailureState();
@@ -1065,6 +1074,10 @@ class PlayerController extends AsyncNotifier<PlayerSnapshot> {
   }
 
   void _cancelPendingPlaybackForPause() {
+    _resumePlaybackPosition =
+        _pendingRemoteSnapshot?.position ??
+        _resumePlaybackPosition ??
+        state.value?.position;
     _preserveLiveResumePosition();
     _resetQueueNavigation();
     _playRequestId++;
@@ -1225,7 +1238,10 @@ class PlayerController extends AsyncNotifier<PlayerSnapshot> {
     TrackInfo track, {
     List<TrackInfo>? queue,
     String? queueSourceId,
-  }) => _startRemoteQueue(track, queue: queue, queueSourceId: queueSourceId);
+  }) {
+    _playbackHistoryTracker?.skipActive();
+    return _startRemoteQueue(track, queue: queue, queueSourceId: queueSourceId);
+  }
 
   Future<void> _startRemoteQueue(
     TrackInfo track, {
@@ -1277,6 +1293,7 @@ class PlayerController extends AsyncNotifier<PlayerSnapshot> {
     String? queueSourceId,
     RecommendationQueueExtender? queueExtender,
   }) async {
+    _playbackHistoryTracker?.skipActive();
     _prepareQueueSourceTransition(queueSourceId);
     _resetQueueNavigation();
     _clearRecommendationQueueExtension();
@@ -1326,6 +1343,7 @@ class PlayerController extends AsyncNotifier<PlayerSnapshot> {
     required List<CatalogPlaybackItem> queue,
     required String playlistId,
   }) async {
+    _playbackHistoryTracker?.skipActive();
     _prepareQueueSourceTransition(playlistQueueSourceId(playlistId));
     _resetQueueNavigation();
     _clearRecommendationQueueExtension();
@@ -1648,8 +1666,7 @@ class PlayerController extends AsyncNotifier<PlayerSnapshot> {
     final pendingSnapshot = _remoteLoadingSnapshot(
       track,
     ).copyWith(position: initialPosition);
-    _pendingRemoteSnapshot = pendingSnapshot;
-    state = AsyncData(pendingSnapshot);
+    _publishRemoteLoadingSnapshot(pendingSnapshot);
 
     try {
       final service = ref.read(playerServiceProvider);
@@ -2137,6 +2154,7 @@ class PlayerController extends AsyncNotifier<PlayerSnapshot> {
       await _retryOrPublishTerminalRemoteFailure(
         track,
         requestId,
+        resumePosition: initialPosition,
         expectedQueueEntryId: pendingSnapshot.queueEntryId,
         initialError: error,
         initialStackTrace: stackTrace,
@@ -2144,7 +2162,10 @@ class PlayerController extends AsyncNotifier<PlayerSnapshot> {
     }
   }
 
-  PlayerSnapshot _remoteLoadingSnapshot(TrackInfo track) {
+  PlayerSnapshot _remoteLoadingSnapshot(
+    TrackInfo track, {
+    Duration position = Duration.zero,
+  }) {
     final current = _currentRemoteTrack;
     final presentationTrack = current == null
         ? track
@@ -2161,6 +2182,7 @@ class PlayerController extends AsyncNotifier<PlayerSnapshot> {
       queueEntryId: _currentRemoteQueueEntryId,
       sourceUrl: presentationTrack.url,
       thumbnailUrl: _stableRemoteThumbnail(presentationTrack),
+      position: position,
       duration: presentationTrack.duration,
       volume:
           state.value?.volume ??
@@ -2169,6 +2191,12 @@ class PlayerController extends AsyncNotifier<PlayerSnapshot> {
       shuffleEnabled: _shuffleEnabled,
       repeatMode: _repeatMode,
     );
+  }
+
+  void _publishRemoteLoadingSnapshot(PlayerSnapshot pending) {
+    _pendingRemoteSnapshot = pending;
+    _observePlaybackHistory(pending);
+    state = AsyncData(pending);
   }
 
   void _showRemoteFallbackNotice(
@@ -2199,9 +2227,14 @@ class PlayerController extends AsyncNotifier<PlayerSnapshot> {
     _remoteRetry.setNotice(requestId, message);
     // This is a recovery step, not a failure of the selected song. Keep the
     // technical cause in diagnostics and show the normal loading state.
-    final pending = _remoteLoadingSnapshot(track);
-    _pendingRemoteSnapshot = pending;
-    state = AsyncData(pending);
+    final position =
+        _pendingRemoteSnapshot?.position ??
+        (state.value != null && _snapshotBelongsToTrack(state.value!, track)
+            ? state.value!.position
+            : Duration.zero);
+    _publishRemoteLoadingSnapshot(
+      _remoteLoadingSnapshot(track, position: position),
+    );
   }
 
   String? _fallbackNoticeFor(int requestId) {
@@ -2600,9 +2633,9 @@ class PlayerController extends AsyncNotifier<PlayerSnapshot> {
     }
     _awaitingPlayback = true;
     _watchPlaybackRecovery();
-    final pendingSnapshot = _remoteLoadingSnapshot(track);
-    _pendingRemoteSnapshot = pendingSnapshot;
-    state = AsyncData(pendingSnapshot);
+    _publishRemoteLoadingSnapshot(
+      _remoteLoadingSnapshot(track, position: resumePosition),
+    );
     try {
       if (mode == AudioResolutionMode.primaryThenFallback) {
         await _runCompleteRemotePlaybackRetryCycle(
@@ -2667,6 +2700,27 @@ class PlayerController extends AsyncNotifier<PlayerSnapshot> {
     }
 
     onResolved?.call(refreshed);
+    await _replayResolvedRemote(
+      refreshed,
+      requestId,
+      resumePosition: resumePosition,
+      expectedQueueEntryId: expectedQueueEntryId,
+    );
+  }
+
+  Future<void> _replayResolvedRemote(
+    TrackInfo refreshed,
+    int requestId, {
+    required Duration resumePosition,
+    required String? expectedQueueEntryId,
+  }) async {
+    if (!_isCurrentRemoteSelection(
+      refreshed,
+      requestId,
+      expectedQueueEntryId,
+    )) {
+      return;
+    }
     _replaceCurrentRemoteTrack(refreshed);
     _remotePrefetch.invalidate();
     final service = ref.read(playerServiceProvider);
@@ -2739,8 +2793,21 @@ class PlayerController extends AsyncNotifier<PlayerSnapshot> {
     required StackTrace initialStackTrace,
   }) {
     final key = _remoteRetryKey(track, requestId, expectedQueueEntryId);
+    final streamUri = Uri.tryParse(track.streamUrl ?? '');
+    final canReconnectExternalStream =
+        (track.streamSource == AudioStreamSource.audioExtension.name ||
+            track.streamSource == AudioStreamSource.jioSaavn.name) &&
+        (streamUri?.scheme == 'http' || streamUri?.scheme == 'https');
+    var reconnectAttempted = false;
     return _remoteRetry.run(
       key: key,
+      retryBackoffs: canReconnectExternalStream
+          ? const [
+              Duration(seconds: 2),
+              Duration(seconds: 5),
+              Duration(seconds: 10),
+            ]
+          : null,
       initialError: initialError,
       initialStackTrace: initialStackTrace,
       isCurrent: () =>
@@ -2754,13 +2821,73 @@ class PlayerController extends AsyncNotifier<PlayerSnapshot> {
         expectedQueueEntryId,
         attempt,
         total,
+        resumePosition,
       ),
-      runCycle: () => _runCompleteRemotePlaybackRetryCycle(
-        track,
-        requestId,
-        resumePosition: resumePosition,
-        expectedQueueEntryId: expectedQueueEntryId,
-      ),
+      runCycle: () async {
+        if (canReconnectExternalStream && !reconnectAttempted) {
+          reconnectAttempted = true;
+          try {
+            // First resume the verified source at its last playback position.
+            // A transient CDN disconnection should not discard lossless audio.
+            if (await _canReconnectExternalAudio(track) &&
+                _isCurrentRemoteSelection(
+                  track,
+                  requestId,
+                  expectedQueueEntryId,
+                )) {
+              await _replayResolvedRemote(
+                track,
+                requestId,
+                resumePosition: resumePosition,
+                expectedQueueEntryId: expectedQueueEntryId,
+              );
+              return;
+            }
+          } catch (error) {
+            if (_isRemoteCancellationError(error) ||
+                !_isCurrentRemoteSelection(
+                  track,
+                  requestId,
+                  expectedQueueEntryId,
+                )) {
+              rethrow;
+            }
+            debugPrint(
+              '[PlayerController] External stream reconnect failed: ${error.runtimeType}',
+            );
+          }
+          try {
+            if (await _refreshAndReplayExternalStream(
+              track,
+              requestId,
+              resumePosition: resumePosition,
+              expectedQueueEntryId: expectedQueueEntryId,
+            )) {
+              return;
+            }
+          } catch (error) {
+            if (_isRemoteCancellationError(error) ||
+                !_isCurrentRemoteSelection(
+                  track,
+                  requestId,
+                  expectedQueueEntryId,
+                )) {
+              rethrow;
+            }
+            debugPrint(
+              '[PlayerController] External stream refresh failed: ${error.runtimeType}',
+            );
+          }
+        }
+        // A stale or unreachable URL must not prevent playback through the
+        // normal catalog resolver and its fallback.
+        await _runCompleteRemotePlaybackRetryCycle(
+          track,
+          requestId,
+          resumePosition: resumePosition,
+          expectedQueueEntryId: expectedQueueEntryId,
+        );
+      },
       onCancelled: () =>
           _clearCancelledRemoteRetryNotice(requestId, expectedQueueEntryId),
       onTerminal: (error, stackTrace) {
@@ -2777,7 +2904,9 @@ class PlayerController extends AsyncNotifier<PlayerSnapshot> {
           track,
           expectedQueueEntryId: expectedQueueEntryId,
           error: error,
+          resumePosition: resumePosition,
         ).copyWith(playWhenReady: _playWhenReady);
+        _resumePlaybackPosition = failedSnapshot.position;
         _clearRemoteFallbackNotice();
         _pendingRemoteSnapshot = null;
         _markRemoteTerminalFailure(track, requestId, expectedQueueEntryId);
@@ -2797,10 +2926,132 @@ class PlayerController extends AsyncNotifier<PlayerSnapshot> {
     );
   }
 
+  Future<bool> _canReconnectExternalAudio(TrackInfo track) async {
+    if (ref.read(playerServiceProvider) is! AudioSourceUpgradePlayer) {
+      return true;
+    }
+    final previousPolicy = ref.read(audioSourcePolicyProvider);
+    final monitor = previousPolicy.useSingleProfile
+        ? null
+        : ref.read(audioNetworkMonitorProvider);
+    final network = await monitor?.current() ?? AudioNetworkKind.unknown;
+    if (_disposed || _userPaused || _explicitlyStopped || !_playWhenReady) {
+      return false;
+    }
+    final policy = ref.read(audioSourcePolicyProvider);
+    return policy.cacheKey == previousPolicy.cacheKey &&
+        policy.allowsUpgrade(network) &&
+        (track.streamSource == AudioStreamSource.audioExtension.name
+            ? policy.canUseExtensions(network)
+            : policy.jioSaavnEnabled);
+  }
+
+  Future<bool> _refreshAndReplayExternalStream(
+    TrackInfo track,
+    int requestId, {
+    required Duration resumePosition,
+    required String? expectedQueueEntryId,
+  }) async {
+    // Re-resolve once without the optional source cache. Recovery is not an
+    // audio quality promotion: the same quality may have a fresh CDN URL.
+    if (_disposed) return false;
+    final service = ref.read(playerServiceProvider);
+    if (service is! AudioSourceUpgradePlayer) return false;
+    var active = true;
+    bool selected() =>
+        active &&
+        !_disposed &&
+        !_userPaused &&
+        !_explicitlyStopped &&
+        _playWhenReady &&
+        _isCurrentRemoteSelection(track, requestId, expectedQueueEntryId);
+    final initialPolicy = ref.read(audioSourcePolicyProvider);
+    final monitor = initialPolicy.useSingleProfile
+        ? null
+        : ref.read(audioNetworkMonitorProvider);
+    try {
+      final network = await monitor?.current() ?? AudioNetworkKind.unknown;
+      if (!selected()) return false;
+      final policy = ref.read(audioSourcePolicyProvider);
+      if (policy.cacheKey != initialPolicy.cacheKey ||
+          !policy.allowsUpgrade(network)) {
+        return false;
+      }
+      bool allowed() =>
+          selected() &&
+          (monitor?.lastKnownKind ?? AudioNetworkKind.unknown) == network &&
+          ref.read(audioSourcePolicyProvider).cacheKey == policy.cacheKey;
+      final snapshot = service.currentSnapshot;
+      final duration =
+          track.duration ??
+          (_snapshotBelongsToTrack(snapshot, track) ? snapshot.duration : null);
+      if (!allowed() || duration == null || duration <= Duration.zero) {
+        return false;
+      }
+      final recording = track.withoutAudioTransport().copyWith(
+        duration: duration,
+      );
+      final candidate = await ref
+          .read(audioSourceRefreshLookupProvider)(
+            recording,
+            currentBitrate: 0,
+            sourcePreference: policy.sourcePreferenceFor(network),
+            shouldContinue: allowed,
+          )
+          .timeout(const Duration(seconds: 45));
+      if (!allowed() || candidate == null || !candidate.isUsable) return false;
+      final uri = Uri.tryParse(candidate.streamUrl);
+      if (uri == null || (uri.scheme != 'http' && uri.scheme != 'https')) {
+        return false;
+      }
+      if (candidate.source == AudioStreamSource.audioExtension
+          ? !policy.canUseExtensions(network) ||
+                !candidate.isVerifiedLosslessExtension
+          : candidate.source != AudioStreamSource.jioSaavn ||
+                !policy.jioSaavnEnabled) {
+        return false;
+      }
+      final refreshed = _mergeTrackInfo(
+        recording,
+        TrackInfo(
+          id: '',
+          title: '',
+          artist: '',
+          url: '',
+          duration: duration,
+          streamUrl: candidate.streamUrl,
+          streamExtension: candidate.streamExtension,
+          streamMimeType: candidate.streamMimeType,
+          streamSource: candidate.source.name,
+          streamFormatId: candidate.formatId,
+          streamCodec: candidate.codec,
+          streamBitrate: candidate.bitrate,
+          streamSampleRate: candidate.sampleRate,
+          streamChannels: candidate.channels,
+          streamBitDepth: candidate.bitDepth,
+          streamClientProfileKey: '',
+          httpHeaders: candidate.httpHeaders ?? const {},
+        ),
+      );
+      await _replayResolvedRemote(
+        refreshed,
+        requestId,
+        resumePosition: resumePosition,
+        expectedQueueEntryId: expectedQueueEntryId,
+      );
+      return true;
+    } finally {
+      // The timeout cannot stop arbitrary Futures, but it invalidates the
+      // provider's continuation guard so a late result cannot be applied.
+      active = false;
+    }
+  }
+
   PlayerSnapshot _remoteTerminalSnapshot(
     TrackInfo attemptedTrack, {
     required String? expectedQueueEntryId,
     required Object error,
+    Duration resumePosition = Duration.zero,
   }) {
     final track = _playingRemoteTrack ?? attemptedTrack;
     final serviceSnapshot = ref.read(playerServiceProvider).currentSnapshot;
@@ -2830,7 +3081,7 @@ class PlayerController extends AsyncNotifier<PlayerSnapshot> {
             ? serviceSnapshot.thumbnailUrl
             : pending?.thumbnailUrl,
       ),
-      position: position,
+      position: position < resumePosition ? resumePosition : position,
       duration: duration,
       volume: serviceSnapshot.volume,
       errorMessage: message.isEmpty ? error.toString() : message,
@@ -2891,6 +3142,7 @@ class PlayerController extends AsyncNotifier<PlayerSnapshot> {
     String? expectedQueueEntryId,
     int attempt,
     int total,
+    Duration resumePosition,
   ) {
     if (!_isCurrentRemoteSelection(track, requestId, expectedQueueEntryId)) {
       return;
@@ -2901,9 +3153,9 @@ class PlayerController extends AsyncNotifier<PlayerSnapshot> {
     _remoteRetry.setNotice(requestId, message);
     _awaitingPlayback = true;
     _watchPlaybackRecovery();
-    final pending = _remoteLoadingSnapshot(track);
-    _pendingRemoteSnapshot = pending;
-    state = AsyncData(pending);
+    _publishRemoteLoadingSnapshot(
+      _remoteLoadingSnapshot(track, position: resumePosition),
+    );
   }
 
   void _clearCancelledRemoteRetryNotice(
@@ -2956,7 +3208,7 @@ class PlayerController extends AsyncNotifier<PlayerSnapshot> {
         if (failedIndex + 1 >= _queue.length) {
           await _finishLiveQueue();
         } else {
-          await playQueueIndex(failedIndex + 1);
+          await playQueueIndex(failedIndex + 1, automatic: true);
         }
       }).catchError((Object error, StackTrace stackTrace) {
         debugPrint(
@@ -2999,8 +3251,12 @@ class PlayerController extends AsyncNotifier<PlayerSnapshot> {
   }
 
   TrackInfo _preserveCatalogMetadata(TrackInfo current, TrackInfo replacement) {
-    if (!_sameLogicalRemoteTrack(current, replacement) ||
-        current.metadataSource != TrackMetadataSource.youtubeMusic ||
+    if (!_sameLogicalRemoteTrack(current, replacement)) return replacement;
+    replacement = replacement.copyWith(
+      albumBrowseId: replacement.albumBrowseId ?? current.albumBrowseId,
+      releaseYear: replacement.releaseYear ?? current.releaseYear,
+    );
+    if (current.metadataSource != TrackMetadataSource.youtubeMusic ||
         replacement.metadataSource == TrackMetadataSource.youtubeMusic) {
       return replacement;
     }
@@ -3011,7 +3267,8 @@ class PlayerController extends AsyncNotifier<PlayerSnapshot> {
       catalogThumbnailUrl: current.catalogThumbnailUrl,
       duration: current.duration,
       album: current.album,
-      albumBrowseId: current.albumBrowseId,
+      albumBrowseId: current.albumBrowseId ?? replacement.albumBrowseId,
+      releaseYear: current.releaseYear ?? replacement.releaseYear,
       viewCount: current.viewCount,
       artists: current.artists,
       artistBrowseIds: current.artistBrowseIds,
@@ -3100,12 +3357,15 @@ class PlayerController extends AsyncNotifier<PlayerSnapshot> {
     List<LocalTrack>? queue,
     bool useNativeQueue = true,
     String? queueSourceId,
-  }) => _startLocalQueue(
-    track,
-    queue: queue,
-    useNativeQueue: useNativeQueue,
-    queueSourceId: queueSourceId,
-  );
+  }) {
+    _playbackHistoryTracker?.skipActive();
+    return _startLocalQueue(
+      track,
+      queue: queue,
+      useNativeQueue: useNativeQueue,
+      queueSourceId: queueSourceId,
+    );
+  }
 
   Future<void> _startLocalQueue(
     LocalTrack track, {
@@ -3639,6 +3899,7 @@ class PlayerController extends AsyncNotifier<PlayerSnapshot> {
                 isRemote: false,
                 errorMessage: readableAudioStreamError(error),
               );
+          _observePlaybackHistory(failed);
           // System media sessions also need the terminal snapshot. A bare
           // AsyncError has no value and would leave their last loading intent
           // active after the source has already failed.
@@ -3747,6 +4008,7 @@ class PlayerController extends AsyncNotifier<PlayerSnapshot> {
         _awaitingPlayback ||
         (pendingRemote != null && !pendingSourceActivated) ||
         _changingLocalTrack;
+    _observePlaybackHistory(current.copyWith(status: PlayerStatus.paused));
     _userPaused = true;
     _releasePlaybackIntent();
     _resetQueueNavigation();
@@ -3802,6 +4064,7 @@ class PlayerController extends AsyncNotifier<PlayerSnapshot> {
     if (_queue.isEmpty) {
       return;
     }
+    _playbackHistoryTracker?.skipActive();
     final previousRemoteTrack = _playingRemoteTrack;
     _queueIndex = _queueNavigation.previousIndex();
     if (_queue[_queueIndex].remote != null) {
@@ -3868,9 +4131,10 @@ class PlayerController extends AsyncNotifier<PlayerSnapshot> {
     }
     if (isLiveQueueActive) {
       if (_queue.isEmpty || _queueIndex + 1 >= _queue.length) {
+        if (!automatic) _playbackHistoryTracker?.skipActive();
         await _finishLiveQueue();
       } else {
-        await playQueueIndex(_queueIndex + 1);
+        await playQueueIndex(_queueIndex + 1, automatic: automatic);
       }
       return;
     }
@@ -3913,6 +4177,7 @@ class PlayerController extends AsyncNotifier<PlayerSnapshot> {
       return;
     }
 
+    if (!automatic) _playbackHistoryTracker?.skipActive();
     final previousRemoteTrack = _playingRemoteTrack;
     _queueIndex = nextIndex;
     if (_queue[_queueIndex].remote != null) {
@@ -3924,7 +4189,7 @@ class PlayerController extends AsyncNotifier<PlayerSnapshot> {
     await _playQueueItem(_queue[_queueIndex], automaticTransition: automatic);
   }
 
-  Future<void> playQueueIndex(int index) async {
+  Future<void> playQueueIndex(int index, {bool automatic = false}) async {
     _resetQueueNavigation();
     if (index < 0 || index >= _queue.length) {
       return;
@@ -3933,6 +4198,7 @@ class PlayerController extends AsyncNotifier<PlayerSnapshot> {
       if (state.value?.wantsToPlay != true) await resume();
       return;
     }
+    if (!automatic) _playbackHistoryTracker?.skipActive();
     final previousRemoteTrack = _playingRemoteTrack;
     _queueIndex = index;
     if (_queue[_queueIndex].remote != null) {
@@ -3983,6 +4249,7 @@ class PlayerController extends AsyncNotifier<PlayerSnapshot> {
   }
 
   Future<void> stop() async {
+    _playbackHistoryTracker?.update(track: null, status: PlayerStatus.stopped);
     _releasePlaybackIntent();
     _userPaused = false;
     _resumeNeedsReload = false;
@@ -4400,57 +4667,102 @@ class PlayerController extends AsyncNotifier<PlayerSnapshot> {
   }
 
   void _observePlaybackHistory(PlayerSnapshot snapshot) {
-    _playbackHistoryTracker?.update(
+    final tracker = _playbackHistoryTracker;
+    if (tracker == null || !tracker.isEnabled) return;
+    tracker.update(
       track: _playbackHistoryTrackFor(snapshot),
-      status: snapshot.status,
+      status: snapshot.status == PlayerStatus.playing && snapshot.isBuffering
+          ? PlayerStatus.loading
+          : snapshot.status,
+      nativeRepeatCount: snapshot.nativeRepeatCount,
     );
   }
 
   PlaybackHistoryTrack? _playbackHistoryTrackFor(PlayerSnapshot snapshot) {
-    if (snapshot.isExternal ||
-        _queueIndex < 0 ||
-        _queueIndex >= _queue.length) {
+    if (_queueIndex < 0 || _queueIndex >= _queue.length) {
       return null;
     }
 
     final item = _queue[_queueIndex];
     final local = item.local;
-    if (local != null &&
+    if (snapshot.isExternal && local?.isDeviceLibraryTrack != true) return null;
+    final remote = item.remote;
+    final matchesLocal =
+        local != null &&
         (snapshot.trackId == local.id ||
-            (item.remote != null &&
-                _snapshotBelongsToTrack(snapshot, item.remote!)))) {
-      return PlaybackHistoryTrackFactory.local(
-        snapshot: snapshot.copyWith(trackId: local.id, isRemote: false),
+            (remote != null && _snapshotBelongsToTrack(snapshot, remote)));
+    final usesLocal = local != null && (matchesLocal || remote == null);
+    final favorite =
+        usesLocal &&
+        !local.isExternal &&
+        ref.read(favoriteTrackIdsProvider).contains(local.id);
+    final remoteEntryId = usesLocal ? null : _currentRemoteQueueEntryId;
+    // Position, playback status, intent and volume don't affect the catalog
+    // metadata. Reuse the canonical artists, video id and history record
+    // until the queue item, fallback source information or local favorite
+    // state actually changes; keep observing every status for qualification.
+    final metadataKey = (
+      item: item,
+      localSourceId: _activeLocalQueueSourceId,
+      request: _playRequestId,
+      index: _queueIndex,
+      remoteEntryId: remoteEntryId,
+      favorite: favorite,
+      snapshotTrackId: snapshot.trackId,
+      snapshotEntryId: snapshot.queueEntryId,
+      sourceUrl: snapshot.sourceUrl,
+      title: snapshot.title,
+      album: snapshot.album,
+      thumbnail: snapshot.thumbnailUrl,
+      duration: snapshot.duration,
+      isRemote: snapshot.isRemote,
+    );
+    if (_historyMetadataKey == metadataKey) return _historyMetadata;
+
+    PlaybackHistoryTrack? metadata;
+    if (usesLocal) {
+      PlaybackEventSource? sourceOverride;
+      if (snapshot.isRemote && remote != null) {
+        final resolvedTransport = Uri.tryParse(remote.streamUrl ?? '');
+        final transport = resolvedTransport?.hasScheme == true
+            ? resolvedTransport
+            : _preparedRemoteAudioSources[_currentRemoteQueueEntryId]?.uri;
+        final usesDownloadedFile =
+            transport?.scheme == 'file' &&
+            transport == File(local.filePath).absolute.uri;
+        sourceOverride = usesDownloadedFile
+            ? PlaybackEventSource.downloaded
+            : PlaybackEventSource.streaming;
+      }
+      metadata = PlaybackHistoryTrackFactory.local(
+        snapshot:
+            matchesLocal && (snapshot.trackId != local.id || snapshot.isRemote)
+            ? snapshot.copyWith(trackId: local.id, isRemote: false)
+            : snapshot,
         track: local,
         playRequestId: _playRequestId,
         queueIndex: _queueIndex,
         queueSourceId: _activeLocalQueueSourceId,
         playlistId: _playlistIdFromQueueSourceId(_activeLocalQueueSourceId),
-        isFavorite: ref.read(favoriteTrackIdsProvider).contains(local.id),
+        isFavorite: favorite,
+        catalog: remote,
+        catalogQueueEntryId: remote == null ? null : _currentRemoteQueueEntryId,
+        sourceOverride: sourceOverride,
       );
-    }
-
-    final remote = item.remote;
-    if (remote != null) {
-      return PlaybackHistoryTrackFactory.remote(
+    } else if (remote != null) {
+      metadata = PlaybackHistoryTrackFactory.remote(
         snapshot: snapshot,
         track: remote,
-        expectedQueueEntryId: _currentRemoteQueueEntryId,
+        expectedQueueEntryId: remoteEntryId,
       );
     }
+    _historyMetadataKey = metadataKey;
+    _historyMetadata = metadata;
+    return metadata;
+  }
 
-    if (local == null) {
-      return null;
-    }
-    return PlaybackHistoryTrackFactory.local(
-      snapshot: snapshot,
-      track: local,
-      playRequestId: _playRequestId,
-      queueIndex: _queueIndex,
-      queueSourceId: _activeLocalQueueSourceId,
-      playlistId: _playlistIdFromQueueSourceId(_activeLocalQueueSourceId),
-      isFavorite: ref.read(favoriteTrackIdsProvider).contains(local.id),
-    );
+  Future<void> flushPlaybackHistory() async {
+    await _playbackHistoryTracker?.flush();
   }
 
   /// Quiesces pending writes before recommendation rows are deleted.
@@ -4537,6 +4849,9 @@ class PlayerController extends AsyncNotifier<PlayerSnapshot> {
         thumbnailUrl: _stableRemoteThumbnail(remote, snapshot.thumbnailUrl),
         duration: remote.duration ?? snapshot.duration,
         isRemote: true,
+        playWhenReady: _playWhenReady,
+        shuffleEnabled: _shuffleEnabled,
+        repeatMode: _repeatMode,
       );
     }
 
@@ -4567,6 +4882,11 @@ class PlayerController extends AsyncNotifier<PlayerSnapshot> {
       );
     }
 
+    if (snapshot.playWhenReady == _playWhenReady &&
+        snapshot.shuffleEnabled == _shuffleEnabled &&
+        snapshot.repeatMode == _repeatMode) {
+      return snapshot;
+    }
     return snapshot.copyWith(
       playWhenReady: _playWhenReady,
       shuffleEnabled: _shuffleEnabled,
@@ -4656,6 +4976,7 @@ class PlayerController extends AsyncNotifier<PlayerSnapshot> {
       duration: metadata.duration ?? current.duration,
       album: metadata.album ?? current.album,
       albumBrowseId: metadata.albumBrowseId ?? current.albumBrowseId,
+      releaseYear: metadata.releaseYear ?? current.releaseYear,
       viewCount: metadata.viewCount ?? current.viewCount,
       artists: metadata.artists.isEmpty ? current.artists : metadata.artists,
       artistBrowseIds: metadata.artistBrowseIds.isEmpty

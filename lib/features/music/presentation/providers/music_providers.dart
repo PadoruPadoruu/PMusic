@@ -86,6 +86,7 @@ import '../../../../services/youtube_music/playlist_sync/playlist_sync_store.dar
 import '../../../../services/youtube_music/playlist_sync/playlist_three_way_merger.dart';
 import '../../../../services/youtube_music/playlist_sync/sqlite_playlist_sync_store.dart';
 import '../../../../services/youtube_music/playlist_sync/youtube_music_account_playlist_gateway.dart';
+import '../../../../services/youtube_music/playlist_sync/youtube_music_playlist_gateway.dart';
 import '../../data/datasources/local_music_datasource.dart';
 import '../../data/datasources/remote_music_datasource.dart';
 import '../../data/models/track_info_model.dart';
@@ -341,36 +342,111 @@ final innerTubePlaybackServiceProvider = Provider<InnerTubePlaybackService>((
 
 final downloaderServiceProvider = Provider<DownloaderService>((ref) {
   late final InnerTubeDownloadService service;
+  Future<AudioStreamResolution?> lookupLossless(
+    String url,
+    TrackInfo? metadata,
+    bool Function() shouldContinue, {
+    bool refresh = false,
+  }) async {
+    final settings = ref.read(settingsControllerProvider).value;
+    if (settings == null ||
+        settings.downloadAudioQuality != AudioQualityProfile.high ||
+        !shouldContinue()) {
+      return null;
+    }
+    final preference = settings.downloadAudioSourcePreference;
+    final extensions = preference.orderedExtensions(
+      settings.audioExtensions,
+      forDownload: true,
+    );
+    if (extensions.isEmpty) return null;
+    bool current() {
+      final latest = ref.read(settingsControllerProvider).value;
+      return shouldContinue() &&
+          latest != null &&
+          latest.downloadAudioQuality == AudioQualityProfile.high &&
+          latest.downloadAudioSourcePreference == preference &&
+          identical(latest.audioExtensions, settings.audioExtensions);
+    }
+
+    final track = metadata ?? await service.getInfo(url);
+    if (!current()) return null;
+    final upgrade = await ref
+        .read(audioExtensionResolverProvider)
+        .findUpgrade(
+          track,
+          extensions: extensions,
+          forDownload: true,
+          allowCached: !refresh,
+          preferredManifestUri: preference.preferredExtensionUri,
+          shouldContinue: current,
+        );
+    return current() ? upgrade : null;
+  }
+
+  Future<AudioStreamResolution?> lookup(
+    String url,
+    TrackInfo? metadata,
+    AudioStreamResolution baseline,
+    bool Function() shouldContinue, {
+    bool refresh = false,
+    bool jioOnly = false,
+  }) async {
+    final preference = ref
+        .read(settingsControllerProvider)
+        .value
+        ?.downloadAudioSourcePreference;
+    if (preference == null) return null;
+    bool canUpgrade() {
+      if (!shouldContinue()) return false;
+      final settings = ref.read(settingsControllerProvider).value;
+      return settings != null &&
+          settings.downloadAudioSourcePreference == preference &&
+          (jioOnly
+              ? settings.jioSaavnEnabled
+              : settings.hasHighQualityDownloadSource &&
+                    (!preference.isJioSaavnOnly || settings.jioSaavnEnabled)) &&
+          settings.downloadAudioQuality == AudioQualityProfile.high;
+    }
+
+    if (!canUpgrade()) return null;
+    final track = metadata ?? await service.getInfo(url);
+    if (!canUpgrade()) return null;
+    final upgrade =
+        await ref.read(
+          refresh
+              ? downloadAudioSourceRefreshLookupProvider
+              : downloadAudioSourceUpgradeLookupProvider,
+        )(
+          track,
+          currentBitrate: baseline.bitrate,
+          // Lossless was already considered independently of the baseline;
+          // do not repeat its network lookup when it had no verified match.
+          sourcePreference: jioOnly
+              ? const AudioSourcePreference.jioSaavn()
+              : preference,
+          shouldContinue: canUpgrade,
+        );
+    return canUpgrade() ? upgrade : null;
+  }
+
   service = InnerTubeDownloadService(
     playback: ref.watch(innerTubePlaybackServiceProvider),
     catalog: ref.watch(youtubeMusicSearchProvider),
-    audioUpgrade: (url, metadata, baseline, shouldContinue) async {
-      final preference = ref
-          .read(settingsControllerProvider)
-          .value
-          ?.downloadAudioSourcePreference;
-      if (preference == null) return null;
-      bool canUpgrade() {
-        if (!shouldContinue()) return false;
-        final settings = ref.read(settingsControllerProvider).value;
-        return settings != null &&
-            settings.downloadAudioSourcePreference == preference &&
-            settings.hasHighQualityDownloadSource &&
-            (!preference.isJioSaavnOnly || settings.jioSaavnEnabled) &&
-            settings.downloadAudioQuality == AudioQualityProfile.high;
-      }
-
-      if (!canUpgrade()) return null;
-      final track = metadata ?? await service.getInfo(url);
-      if (!canUpgrade()) return null;
-      final upgrade = await ref.read(downloadAudioSourceUpgradeLookupProvider)(
-        track,
-        currentBitrate: baseline.bitrate,
-        sourcePreference: preference,
-        shouldContinue: canUpgrade,
-      );
-      return canUpgrade() ? upgrade : null;
-    },
+    losslessLookup: lookupLossless,
+    refreshLosslessLookup: (url, metadata, shouldContinue) =>
+        lookupLossless(url, metadata, shouldContinue, refresh: true),
+    audioUpgrade: lookup,
+    postLosslessAudioUpgrade: (url, metadata, baseline, shouldContinue) =>
+        lookup(url, metadata, baseline, shouldContinue, jioOnly: true),
+    refreshAudioUpgrade: (url, metadata, baseline, shouldContinue) => lookup(
+      url,
+      metadata,
+      baseline,
+      shouldContinue,
+      refresh: true,
+      jioOnly: true,
+    ),
   );
   ref.onDispose(() => unawaited(service.dispose()));
   return service;
@@ -2663,12 +2739,14 @@ class RemoteCollectionData {
     this.title,
     this.subtitle,
     this.artworkSource,
+    this.isComplete = true,
   }) : tracks = List<TrackInfo>.unmodifiable(tracks);
 
   final String? title;
   final String? subtitle;
   final String? artworkSource;
   final List<TrackInfo> tracks;
+  final bool isComplete;
 }
 
 typedef YouTubeMusicAuthenticatedPlaylistLoader =
@@ -2705,7 +2783,7 @@ final homeCollectionDetailProvider = FutureProvider.autoDispose
         final detail = await (search as YouTubeMusicCollectionDetailLookup)
             .getCollectionDetail(
               normalizedBrowseId,
-              limit: innerTubeDetailResultLimit,
+              limit: innerTubeCollectionResultLimit(normalizedBrowseId),
             );
         final tracks = detail.songs
             .map(trackInfoFromInnerTubeSong)
@@ -2717,6 +2795,7 @@ final homeCollectionDetailProvider = FutureProvider.autoDispose
               _nonEmptyCollectionText(detail.thumbnailUrl) ??
               (tracks.isEmpty ? null : tracks.first.thumbnailUrl),
           tracks: tracks,
+          isComplete: detail.isComplete,
         );
       }
 
@@ -2755,7 +2834,7 @@ final incomingYouTubeMusicPlaylistDetailProvider = FutureProvider.autoDispose
       StackTrace? anonymousStackTrace;
       try {
         anonymous = await anonymousFuture;
-        if (anonymous.tracks.isNotEmpty) {
+        if (anonymous.tracks.isNotEmpty && anonymous.isComplete) {
           return anonymous;
         }
       } catch (error, stackTrace) {
@@ -2771,7 +2850,14 @@ final incomingYouTubeMusicPlaylistDetailProvider = FutureProvider.autoDispose
           // very large private playlist is still more useful than the empty
           // anonymous representation, while synchronization keeps requiring
           // complete snapshots in its own stricter path.
-          return _remoteCollectionDataFromAuthenticatedPlaylist(snapshot);
+          final authenticated = _remoteCollectionDataFromAuthenticatedPlaylist(
+            snapshot,
+          );
+          if (authenticated.isComplete ||
+              anonymous == null ||
+              authenticated.tracks.length >= anonymous.tracks.length) {
+            return authenticated;
+          }
         } catch (error) {
           debugPrint('Authenticated playlist link fallback failed: $error');
         }
@@ -2830,6 +2916,7 @@ RemoteCollectionData _remoteCollectionDataFromAuthenticatedPlaylist(
         _nonEmptyCollectionText(summary?.thumbnailUrl) ??
         (tracks.isEmpty ? null : tracks.first.thumbnailUrl),
     tracks: tracks,
+    isComplete: snapshot.isComplete,
   );
 }
 
@@ -2867,7 +2954,7 @@ final homeCollectionTracksProvider = FutureProvider.autoDispose
       final lookup = search as YouTubeMusicCollectionLookup;
       final songs = await lookup.getCollectionSongs(
         normalizedBrowseId,
-        limit: innerTubeDetailResultLimit,
+        limit: innerTubeCollectionResultLimit(normalizedBrowseId),
       );
       return List.unmodifiable(songs.map(trackInfoFromInnerTubeSong));
     });

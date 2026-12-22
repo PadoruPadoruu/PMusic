@@ -28,6 +28,10 @@ internal class ExternalAudioIntentHandler(private val context: Context) {
         override fun sizeOf(key: String, value: ByteArray): Int = value.size
     }
     private val missingArtworkKeys = LinkedHashSet<String>()
+    private var artworkGeneration = 0L
+
+    val currentArtworkGeneration: Long
+        get() = synchronized(artworkCacheLock) { artworkGeneration }
 
     /**
      * Returns the audio catalog exposed by MediaStore across every mounted
@@ -39,6 +43,7 @@ internal class ExternalAudioIntentHandler(private val context: Context) {
         // A manual catalog refresh is also the point at which externally
         // edited metadata should become visible during this app session.
         synchronized(artworkCacheLock) {
+            artworkGeneration++
             artworkCache.evictAll()
             missingArtworkKeys.clear()
         }
@@ -78,15 +83,22 @@ internal class ExternalAudioIntentHandler(private val context: Context) {
         val targetWidth = artworkWidthBucket(requestedWidth)
         val key = "$targetWidth:$uri"
         val missingKey = uri.toString()
-        synchronized(artworkCacheLock) {
+        val generation = synchronized(artworkCacheLock) {
             artworkCache.get(key)?.let { return it }
             if (missingArtworkKeys.contains(missingKey)) {
                 return null
             }
+            artworkGeneration
         }
 
         val encoded = resolveArtwork(uri, targetWidth)
         synchronized(artworkCacheLock) {
+            // A catalog refresh may have invalidated the cache while we read
+            // this artwork. Finish the original request without filling the
+            // new cache with stale data.
+            if (generation != artworkGeneration) {
+                return encoded?.takeIf { it.isNotEmpty() }
+            }
             if (encoded == null || encoded.isEmpty()) {
                 rememberMissingArtwork(missingKey)
                 return null
@@ -172,13 +184,6 @@ internal class ExternalAudioIntentHandler(private val context: Context) {
             }
             bitmap.recycle()
         }
-    }
-
-    private fun artworkWidthBucket(requestedWidth: Int): Int = when {
-        requestedWidth <= 128 -> 128
-        requestedWidth <= 256 -> 256
-        requestedWidth <= 512 -> 512
-        else -> MAX_ARTWORK_WIDTH
     }
 
     private fun rememberMissingArtwork(key: String) {
@@ -363,6 +368,11 @@ internal class ExternalAudioIntentHandler(private val context: Context) {
             add(MediaStore.Audio.AudioColumns.TITLE)
             add(MediaStore.Audio.AudioColumns.ARTIST)
             add(MediaStore.Audio.AudioColumns.ALBUM)
+            add(MediaStore.Audio.AudioColumns.ALBUM_ID)
+            add(MediaStore.Audio.AudioColumns.YEAR)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                add(MediaStore.Audio.AudioColumns.GENRE)
+            }
             add(MediaStore.Audio.AudioColumns.DURATION)
             add(MediaStore.MediaColumns.MIME_TYPE)
             add(MediaStore.MediaColumns.DATA)
@@ -428,6 +438,15 @@ internal class ExternalAudioIntentHandler(private val context: Context) {
                 ?.takeUnless { it.equals("<unknown>", ignoreCase = true) },
             album = cursor.stringOrNull(MediaStore.Audio.AudioColumns.ALBUM)
                 ?.takeUnless { it.equals("<unknown>", ignoreCase = true) },
+            albumId = cursor.longOrNull(MediaStore.Audio.AudioColumns.ALBUM_ID)
+                ?.takeIf { it > 0L },
+            releaseYear = cursor.longOrNull(MediaStore.Audio.AudioColumns.YEAR)
+                ?.takeIf { it in 1000L..9999L }?.toInt(),
+            genre = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                cursor.stringOrNull(MediaStore.Audio.AudioColumns.GENRE)
+            } else {
+                null
+            },
             durationMs = cursor.longOrNull(MediaStore.Audio.AudioColumns.DURATION)
                 ?.takeIf { it > 0L },
             mimeType = cursor.stringOrNull(MediaStore.MediaColumns.MIME_TYPE)
@@ -503,6 +522,8 @@ internal class ExternalAudioIntentHandler(private val context: Context) {
             title = primary.title ?: metadata.title,
             artist = primary.artist ?: metadata.artist,
             album = primary.album ?: metadata.album,
+            albumId = metadata.albumId ?: primary.albumId,
+            releaseYear = primary.releaseYear ?: metadata.releaseYear,
             durationMs = primary.durationMs ?: metadata.durationMs,
             mimeType = primary.mimeType ?: metadata.mimeType,
             relativePath = metadata.relativePath ?: primary.relativePath,
@@ -552,6 +573,11 @@ internal class ExternalAudioIntentHandler(private val context: Context) {
             "title" to title,
             "artist" to row.artist,
             "album" to row.album,
+            "albumId" to row.albumId?.takeIf { row.album != null }?.let {
+                "android-album:${row.volumeName ?: "external"}:$it"
+            },
+            "releaseYear" to row.releaseYear,
+            "genre" to row.genre,
             "durationMs" to row.durationMs,
             "mimeType" to row.mimeType,
             "relativePath" to row.relativePath,
@@ -618,6 +644,9 @@ internal class ExternalAudioIntentHandler(private val context: Context) {
         val title: String? = null,
         val artist: String? = null,
         val album: String? = null,
+        val albumId: Long? = null,
+        val releaseYear: Int? = null,
+        val genre: String? = null,
         val durationMs: Long? = null,
         val mimeType: String? = null,
         val relativePath: String? = null,
@@ -639,6 +668,13 @@ internal class ExternalAudioIntentHandler(private val context: Context) {
         private const val ARTWORK_CACHE_BYTES = 24 * 1024 * 1024
         private const val MAX_MISSING_ARTWORK_KEYS = 512
         private const val ARTWORK_JPEG_QUALITY = 90
+
+        fun artworkWidthBucket(requestedWidth: Int): Int = when {
+            requestedWidth <= 128 -> 128
+            requestedWidth <= 256 -> 256
+            requestedWidth <= 512 -> 512
+            else -> MAX_ARTWORK_WIDTH
+        }
         private val APPLICATION_AUDIO_MIME_TYPES = setOf(
             "application/ogg",
             "application/x-ogg",

@@ -278,11 +278,78 @@ class YouTubeMusicAccountParser {
     _isVerifiablePlaylistEntry,
   );
 
+  /// A system Liked Music collection may contain a playlist shelf with no
+  /// `contents` property at all. This is distinct from an unknown response,
+  /// a sign-in prompt, or a truncated page. Never infer emptiness from absence
+  /// of rows alone: the shelf must identify LM, or the recognized header must
+  /// explicitly declare zero tracks.
+  bool isExplicitEmptyLikedMusicPage(Object? root) {
+    if (_explicitlySignedOut(root) ||
+        parsePlaylistEntries(root, startingPosition: 0).isNotEmpty ||
+        parsePlaylistEntryContinuationTokens(root).isNotEmpty) {
+      return false;
+    }
+    final shelves = _renderers(root, 'musicPlaylistShelfRenderer').toList();
+    final header = parsePlaylistHeader(root, playlistId: 'LM');
+    if ((header?.itemCount ?? 0) > 0) return false;
+    if (shelves.isEmpty) {
+      // Some clients render an explicit empty-state notice rather than a
+      // playlist shelf. A notice alone is insufficient: require either the
+      // zero-count header or the server's authenticated LM browse marker.
+      final authenticated = _authenticatedLikedMusicBrowse(root);
+      return (authenticated && header?.itemCount == 0) ||
+          ((header?.itemCount == 0 || authenticated) &&
+              _hasEmptyLikedMusicNotice(root));
+    }
+    if (shelves.length != 1) return false;
+    final shelf = shelves.single;
+    final id = _nonEmptyString(shelf['playlistId']);
+    final knownIdentity = id != null && canonicalPlaylistId(id) == 'LM';
+    if (!knownIdentity && header?.itemCount != 0) return false;
+    if (id != null && !knownIdentity) return false;
+    final contents = shelf['contents'];
+    return !shelf.containsKey('contents') ||
+        (contents is List &&
+            (contents.isEmpty ||
+                contents.every((item) {
+                  final map = _asMap(item);
+                  return map != null &&
+                      const [
+                        'musicNotifierShelfRenderer',
+                        'musicEmptyStateRenderer',
+                        'messageRenderer',
+                      ].any(map.containsKey) &&
+                      _hasEmptyLikedMusicNotice(map);
+                })));
+  }
+
+  /// Only fixed schema names and flags; safe to log for an unrecognized LM
+  /// response without exposing the user, titles, URLs or continuation tokens.
+  String likedMusicShape(Object? root) {
+    final counts = <String, int>{};
+    for (final map in _walkMaps(root)) {
+      for (final key in map.keys) {
+        if (RegExp(r'^[A-Za-z][A-Za-z0-9]{0,64}Renderer$').hasMatch(key) &&
+            counts.length < 50) {
+          counts.update(key, (value) => value + 1, ifAbsent: () => 1);
+        }
+      }
+    }
+    return 'renderers=$counts; '
+        'header=${parsePlaylistHeader(root, playlistId: 'LM') != null}; '
+        'declaredCount=${parsePlaylistHeader(root, playlistId: 'LM')?.itemCount}; '
+        'authenticatedLM=${_authenticatedLikedMusicBrowse(root)}; '
+        'emptyNotice=${_hasEmptyLikedMusicNotice(root)}; '
+        'rows=${parsePlaylistEntries(root, startingPosition: 0).length}; '
+        'continuations=${parsePlaylistEntryContinuationTokens(root).length}';
+  }
+
   bool isSavedPlaylistPage(Object? root) => _isCollectionPage(
     root,
     _savedPlaylistContainers(root),
     _savedPlaylistRendererNames,
     _isVerifiablePlaylistSummary,
+    isNonDataItem: _isCreatePlaylistControl,
   );
 
   bool isSubscribedArtistPage(Object? root) => _isCollectionPage(
@@ -610,8 +677,9 @@ bool _isCollectionPage(
   Object? root,
   List<Map<String, Object?>> containers,
   List<String> rendererNames,
-  _RendererVerifier verifier,
-) {
+  _RendererVerifier verifier, {
+  bool Function(Map<String, Object?> item)? isNonDataItem,
+}) {
   final collections = containers.isNotEmpty
       ? containers.expand(_savedPlaylistCollections).toList(growable: false)
       : _legacyCollectionForResponse(root, rendererNames, verifier);
@@ -620,6 +688,7 @@ bool _isCollectionPage(
     for (final value in collection) {
       final item = _asMap(value);
       if (item == null) return false;
+      if (isNonDataItem?.call(item) ?? false) continue;
       final continuation = _asMap(item['continuationItemRenderer']);
       if (continuation != null) {
         final tokens = <String>{};
@@ -746,6 +815,112 @@ List<_RendererCollection> _legacyRendererCollections(
 
 bool _isVerifiablePlaylistSummary(Map<String, Object?> renderer) {
   return _playlistId(renderer) != null && _playlistTitle(renderer) != null;
+}
+
+/// The authenticated playlist grid includes a "New playlist" tile. It uses
+/// the same renderer as a real playlist, but opens a creation dialog instead
+/// of navigating to a playlist ID. Treat only this explicit UI action as
+/// non-data; an arbitrary missing ID or title must still fail validation.
+bool _isCreatePlaylistControl(Map<String, Object?> item) {
+  for (final name in _savedPlaylistRendererNames) {
+    final renderer = _asMap(item[name]);
+    if (renderer == null || _playlistId(renderer) != null) continue;
+    bool isCreationAction(Object? endpoint) =>
+        _asMap(_asMap(endpoint)?['createPlaylistEndpoint']) != null;
+    if (isCreationAction(renderer['navigationEndpoint'])) return true;
+    final runs = _asMap(renderer['title'])?['runs'];
+    if (runs is List &&
+        runs.any(
+          (run) => isCreationAction(_asMap(run)?['navigationEndpoint']),
+        )) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool _authenticatedLikedMusicBrowse(Object? root) {
+  final context = _asMap(_asMap(root)?['responseContext']);
+  final services = context?['serviceTrackingParams'];
+  if (services is! List) return false;
+  for (final service in services) {
+    final map = _asMap(service);
+    if (map?['service'] != 'GFEEDBACK' || map?['params'] is! List) continue;
+    final values = <String, Object?>{};
+    for (final item in map!['params'] as List) {
+      final parameter = _asMap(item);
+      final key = _nonEmptyString(parameter?['key']);
+      if (key != null) values[key] = parameter?['value'];
+    }
+    if (values['logged_in'].toString() == '1' &&
+        const {'VLLM', 'LM'}.contains(values['browse_id'])) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool _explicitlySignedOut(Object? root) {
+  final context = _asMap(_asMap(root)?['responseContext']);
+  if (_asMap(context?['mainAppWebResponseContext'])?['loggedOut'] == true) {
+    return true;
+  }
+  final services = context?['serviceTrackingParams'];
+  if (services is! List) return false;
+  for (final service in services) {
+    final map = _asMap(service);
+    if (map?['service'] != 'GFEEDBACK' || map?['params'] is! List) continue;
+    for (final item in map!['params'] as List) {
+      final parameter = _asMap(item);
+      if (parameter?['key'] == 'logged_in' &&
+          parameter?['value'].toString() == '0') {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+bool _hasEmptyLikedMusicNotice(Object? root) {
+  const messages = {
+    'no songs',
+    'no songs here yet',
+    'no songs yet',
+    'no liked songs',
+    'no liked songs yet',
+    'no liked songs found',
+    'this playlist is empty',
+    'this playlist has no songs',
+    'your liked songs will appear here',
+    'songs you like will appear here',
+    'songs you like will show up here',
+    'no hay canciones',
+    'todavía no hay canciones',
+    'aún no hay canciones',
+    'no tienes canciones que te gusten',
+    'esta playlist está vacía',
+    'esta lista de reproducción está vacía',
+    'no hay canciones en esta lista de reproducción',
+    'las canciones que te gustan aparecerán aquí',
+    'las canciones que te gustan se mostrarán aquí',
+  };
+  for (final name in const [
+    'musicNotifierShelfRenderer',
+    'musicEmptyStateRenderer',
+    'messageRenderer',
+  ]) {
+    for (final renderer in _renderers(root, name)) {
+      final texts = _metadataTexts(renderer);
+      if (texts.any(
+        (value) => messages.contains(
+          value.trim().toLowerCase().replaceFirst(RegExp(r'[.!…]+$'), ''),
+        ),
+      )) {
+        return true;
+      }
+    }
+  }
+  return false;
 }
 
 bool _isVerifiablePlaylistEntry(Map<String, Object?> renderer) {

@@ -52,6 +52,8 @@ import androidx.media3.common.TrackGroup;
 import androidx.media3.exoplayer.dash.DashMediaSource; // Deprecated
 import androidx.media3.exoplayer.hls.HlsMediaSource; // Deprecated
 import androidx.media3.exoplayer.trackselection.TrackSelectionArray;
+import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy;
+import androidx.media3.exoplayer.upstream.DefaultAllocator;
 import androidx.media3.datasource.DataSource;
 import androidx.media3.datasource.DefaultDataSource;
 import androidx.media3.datasource.DefaultHttpDataSource;
@@ -85,6 +87,48 @@ public class AudioPlayer implements MethodCallHandler, Player.Listener, Metadata
     private static final long BUFFER_POSITION_BROADCAST_INTERVAL_MS = 500L;
     private static final long SKIPPED_POSITION_POLL_INTERVAL_MS = 200L;
     private static final long SKIPPED_POSITION_DRIFT_THRESHOLD_MS = 200L;
+    private static final class BStreamLoadErrorHandlingPolicy extends DefaultLoadErrorHandlingPolicy {
+        @Override
+        public int getMinimumLoadableRetryCount(int dataType) {
+            // Retain Media3's larger retry budget for progressive live audio.
+            return Math.max(4, super.getMinimumLoadableRetryCount(dataType));
+        }
+    }
+
+    // Ordinary music can start before five seconds of encoded audio have
+    // arrived, especially for high-bitrate FLAC. The causal silence processor
+    // still needs its full 4.5 s lookahead plus margin when explicitly enabled.
+    private final class BStreamLoadControl extends DefaultLoadControl {
+        private final long silenceStartBufferUs;
+
+        BStreamLoadControl(Map<?, ?> config) {
+            super(new DefaultAllocator(true, C.DEFAULT_BUFFER_SEGMENT_SIZE),
+                    (int)(getLong(config.get("minBufferDuration")) / 1000),
+                    (int)(getLong(config.get("maxBufferDuration")) / 1000),
+                    (int)(getLong(config.get("bufferForPlaybackDuration")) / 1000),
+                    (int)(getLong(config.get("bufferForPlaybackAfterRebufferDuration")) / 1000),
+                    config.get("targetBufferBytes") == null ? DEFAULT_TARGET_BUFFER_BYTES
+                            : (Integer)config.get("targetBufferBytes"),
+                    (Boolean)config.get("prioritizeTimeOverSizeThresholds"),
+                    (int)(getLong(config.get("backBufferDuration")) / 1000), false);
+            silenceStartBufferUs = Math.min(5_000_000L, getLong(config.get("minBufferDuration")));
+        }
+
+        @Override
+        public boolean shouldStartPlayback(LoadControl.Parameters parameters) {
+            if (skipSilenceEnabled) {
+                long minimumUs = silenceStartBufferUs;
+                if (parameters.targetLiveOffsetUs != C.TIME_UNSET) {
+                    minimumUs = Math.min(minimumUs, parameters.targetLiveOffsetUs / 2);
+                }
+                if (Util.getPlayoutDurationForMediaDuration(
+                        parameters.bufferedDurationUs, parameters.playbackSpeed) < minimumUs) {
+                    return false;
+                }
+            }
+            return super.shouldStartPlayback(parameters);
+        }
+    }
 
     private static Random random = new Random();
 
@@ -158,7 +202,7 @@ public class AudioPlayer implements MethodCallHandler, Player.Listener, Metadata
     private String errorMessage;
     private Integer currentIndex;
     private final Handler handler = new Handler(Looper.getMainLooper());
-    private boolean skipSilenceEnabled;
+    private volatile boolean skipSilenceEnabled;
     private long lastBufferPositionBroadcastTime;
     private final Runnable bufferWatcher = new Runnable() {
         @Override
@@ -256,19 +300,7 @@ public class AudioPlayer implements MethodCallHandler, Player.Listener, Metadata
         if (audioLoadConfiguration != null) {
             Map<?, ?> loadControlMap = (Map<?, ?>)audioLoadConfiguration.get("androidLoadControl");
             if (loadControlMap != null) {
-                DefaultLoadControl.Builder builder = new DefaultLoadControl.Builder()
-                    .setBufferDurationsMs(
-                        (int)((getLong(loadControlMap.get("minBufferDuration")))/1000),
-                        (int)((getLong(loadControlMap.get("maxBufferDuration")))/1000),
-                        (int)((getLong(loadControlMap.get("bufferForPlaybackDuration")))/1000),
-                        (int)((getLong(loadControlMap.get("bufferForPlaybackAfterRebufferDuration")))/1000)
-                    )
-                    .setPrioritizeTimeOverSizeThresholds((Boolean)loadControlMap.get("prioritizeTimeOverSizeThresholds"))
-                    .setBackBuffer((int)((getLong(loadControlMap.get("backBufferDuration")))/1000), false);
-                if (loadControlMap.get("targetBufferBytes") != null) {
-                    builder.setTargetBufferBytes((Integer)loadControlMap.get("targetBufferBytes"));
-                }
-                loadControl = builder.build();
+                loadControl = new BStreamLoadControl(loadControlMap);
             }
             Map<?, ?> livePlaybackSpeedControlMap = (Map<?, ?>)audioLoadConfiguration.get("androidLivePlaybackSpeedControl");
             if (livePlaybackSpeedControlMap != null) {
@@ -762,12 +794,14 @@ public class AudioPlayer implements MethodCallHandler, Player.Listener, Metadata
         switch ((String)map.get("type")) {
         case "progressive":
             return new ProgressiveMediaSource.Factory(buildDataSourceFactory(mapGet(map, "headers")), buildExtractorsFactory(mapGet(map, "options")))
+                    .setLoadErrorHandlingPolicy(new BStreamLoadErrorHandlingPolicy())
                     .createMediaSource(new MediaItem.Builder()
                             .setUri(Uri.parse((String)map.get("uri")))
                             .setTag(id)
                             .build());
         case "dash":
             return new DashMediaSource.Factory(buildDataSourceFactory(mapGet(map, "headers")))
+                    .setLoadErrorHandlingPolicy(new BStreamLoadErrorHandlingPolicy())
                     .createMediaSource(new MediaItem.Builder()
                             .setUri(Uri.parse((String)map.get("uri")))
                             .setMimeType(MimeTypes.APPLICATION_MPD)
@@ -775,6 +809,7 @@ public class AudioPlayer implements MethodCallHandler, Player.Listener, Metadata
                             .build());
         case "hls":
             return new HlsMediaSource.Factory(buildDataSourceFactory(mapGet(map, "headers")))
+                    .setLoadErrorHandlingPolicy(new BStreamLoadErrorHandlingPolicy())
                     .createMediaSource(new MediaItem.Builder()
                             .setUri(Uri.parse((String)map.get("uri")))
                             .setMimeType(MimeTypes.APPLICATION_M3U8)
@@ -868,6 +903,8 @@ public class AudioPlayer implements MethodCallHandler, Player.Listener, Metadata
         }
         DefaultHttpDataSource.Factory httpDataSourceFactory = new DefaultHttpDataSource.Factory()
             .setUserAgent(userAgent)
+            .setConnectTimeoutMs(15000)
+            .setReadTimeoutMs(30000)
             .setAllowCrossProtocolRedirects(true);
         if (stringHeaders != null && stringHeaders.size() > 0) {
             httpDataSourceFactory.setDefaultRequestProperties(stringHeaders);
@@ -1240,8 +1277,8 @@ public class AudioPlayer implements MethodCallHandler, Player.Listener, Metadata
     }
 
     public void setSkipSilenceEnabled(final boolean enabled) {
-        player.setSkipSilenceEnabled(enabled);
         skipSilenceEnabled = enabled;
+        player.setSkipSilenceEnabled(enabled);
         updateBStreamOutputPolicy();
         updatePosition();
         enqueuePlaybackEvent();

@@ -25,15 +25,26 @@ final audioSourceUsesSingleProfileProvider = Provider<bool>(
 
 final audioSourcePolicyProvider = Provider<AudioSourcePolicy>((ref) {
   final settings = ref.watch(settingsControllerProvider).value;
-  final enabledExtensions = settings?.audioExtensions.where(
-    (item) => item.enabled,
-  );
+  final enabledExtensions = settings == null
+      ? null
+      : const AudioSourcePreference.automatic().orderedExtensions(
+          settings.audioExtensions,
+          forDownload: false,
+        );
   return AudioSourcePolicy(
     jioSaavnEnabled: settings?.jioSaavnEnabled ?? false,
     audioExtensionRevision:
         enabledExtensions == null || enabledExtensions.isEmpty
         ? null
-        : Object.hashAll(enabledExtensions.map((item) => item.manifestUri)),
+        : Object.hashAll(
+            enabledExtensions.map(
+              (item) => Object.hash(
+                item.manifestUri,
+                item.protocol,
+                Object.hashAll(item.memberUris),
+              ),
+            ),
+          ),
     wifiAudioQuality: settings?.wifiAudioQuality ?? AudioQualityProfile.high,
     mobileAudioQuality:
         settings?.mobileAudioQuality ?? AudioQualityProfile.standard,
@@ -63,9 +74,19 @@ final audioSourceUpgradeLookupProvider = Provider<AudioSourceUpgradeLookup>(
   (ref) => _audioSourceUpgradeLookup(ref),
 );
 
+final audioSourceRefreshLookupProvider = Provider<AudioSourceUpgradeLookup>(
+  (ref) => _audioSourceUpgradeLookup(ref, allowCached: false),
+);
+
 final downloadAudioSourceUpgradeLookupProvider =
     Provider<AudioSourceUpgradeLookup>(
       (ref) => _audioSourceUpgradeLookup(ref, forDownload: true),
+    );
+
+final downloadAudioSourceRefreshLookupProvider =
+    Provider<AudioSourceUpgradeLookup>(
+      (ref) =>
+          _audioSourceUpgradeLookup(ref, forDownload: true, allowCached: false),
     );
 
 final audioExtensionResolverProvider = Provider<AudioExtensionResolver>((ref) {
@@ -77,6 +98,7 @@ final audioExtensionResolverProvider = Provider<AudioExtensionResolver>((ref) {
 AudioSourceUpgradeLookup _audioSourceUpgradeLookup(
   Ref ref, {
   bool forDownload = false,
+  bool allowCached = true,
 }) {
   return (track, {currentBitrate, sourcePreference, shouldContinue}) async {
     final settings = ref.read(settingsControllerProvider).value;
@@ -100,6 +122,8 @@ AudioSourceUpgradeLookup _audioSourceUpgradeLookup(
             track,
             extensions: extensions,
             forDownload: forDownload,
+            allowCached: allowCached,
+            preferredManifestUri: preference.preferredExtensionUri,
             shouldContinue: canUseExtensions,
           );
       if (candidate != null && canUseExtensions()) return candidate;
@@ -113,6 +137,7 @@ AudioSourceUpgradeLookup _audioSourceUpgradeLookup(
         .findUpgrade(
           track,
           currentBitrate: currentBitrate,
+          allowCached: allowCached,
           shouldContinue: canUseJioSaavn,
         );
     return canUseJioSaavn() ? candidate : null;

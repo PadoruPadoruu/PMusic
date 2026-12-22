@@ -5,6 +5,7 @@ import 'dart:io';
 import 'dart:math' as math;
 
 import '../../core/utils/background_work.dart';
+import 'account/youtube_music_account_parser.dart';
 import 'innertube_exceptions.dart';
 import 'innertube_models.dart';
 import 'innertube_json_parser.dart';
@@ -22,6 +23,15 @@ export 'innertube_transport.dart';
 /// pages opt into this separate bound so a large response is not truncated by
 /// the discovery limit.
 const int innerTubeDetailResultLimit = 100;
+
+/// Ordinary playlists have their own generous safety bound. Generated radio
+/// and discovery collections retain the smaller interactive queue limit.
+const int innerTubePlaylistResultLimit = 5000;
+
+int innerTubeCollectionResultLimit(String browseId) =>
+    browseId.startsWith('VLRD')
+    ? innerTubeDetailResultLimit
+    : innerTubePlaylistResultLimit;
 
 /// Optional persistence boundary for YouTube's anonymous visitor identifier.
 ///
@@ -396,6 +406,7 @@ class InnerTubeSearchService
   static const int maxMoodGenrePageSections = 24;
   static const int _maxHomeContinuationRequests = 1;
   static const int maxDetailContinuationRequests = 4;
+  static const int maxPlaylistContinuationRequests = 100;
   static const int maxArtistSongs = 1000;
   static const int maxArtistSongsContinuationRequests = 20;
   static const int maxArtistReleases = 1000;
@@ -927,11 +938,16 @@ class InnerTubeSearchService
         'Must be a YouTube Music playlist browse ID beginning with VL.',
       );
     }
-    _validateDetailResultLimit(limit);
+    final maximum = innerTubeCollectionResultLimit(normalizedBrowseId);
+    if (limit < 1 || limit > maximum) {
+      throw RangeError.range(limit, 1, maximum, 'limit');
+    }
     final page = await _getDetailPage(
       browseId: normalizedBrowseId,
       limit: limit,
       isAlbum: false,
+      fullPlaylist:
+          limit > maxDetailResults && !normalizedBrowseId.startsWith('VLRD'),
     );
     final header = page.header;
     return InnerTubeCollectionDetail(
@@ -940,6 +956,7 @@ class InnerTubeSearchService
       subtitle: header.subtitle,
       thumbnailUrl: header.thumbnailUrl,
       songs: page.songs,
+      isComplete: page.isComplete,
     );
   }
 
@@ -970,6 +987,7 @@ class InnerTubeSearchService
     required String browseId,
     required int limit,
     required bool isAlbum,
+    bool fullPlaylist = false,
   }) async {
     var configuration = await _configuration();
     var response = await _requestBrowse(configuration, browseId: browseId);
@@ -985,15 +1003,28 @@ class InnerTubeSearchService
         songParser: _parser,
         albumParser: _albumParser,
         isAlbum: isAlbum,
+        albumBrowseId: isAlbum ? browseId : null,
         parseHeader: !isAlbum,
         limit: limit,
+        fullPlaylist: fullPlaylist,
       ).parse,
     );
     final initialHeader = page.header;
     final songs = <InnerTubeSong>[];
     final seenVideoIds = <String>{};
+    final seenOccurrences = <String>{};
+    var observedRows = 0;
+    var complete = true;
+    final declaredCount = page.declaredPlaylistCount;
 
     void addPage(_ParsedInnerTubeDetailResponse page) {
+      if (fullPlaylist) {
+        if (!page.isPlaylistPage ||
+            page.occurrenceIds.any((id) => !seenOccurrences.add(id))) {
+          complete = false;
+        }
+        observedRows += page.playlistRowCount;
+      }
       for (final song in page.songs) {
         if (seenVideoIds.add(song.videoId)) {
           songs.add(song);
@@ -1007,8 +1038,13 @@ class InnerTubeSearchService
     var continuationRequests = 0;
     var continuation = page.continuation;
     while (songs.length < limit &&
+        (!fullPlaylist || observedRows < limit) &&
         continuation != null &&
-        continuationRequests < maxDetailContinuationRequests &&
+        complete &&
+        continuationRequests <
+            (fullPlaylist
+                ? maxPlaylistContinuationRequests
+                : maxDetailContinuationRequests) &&
         requestedContinuationTokens.add(continuation)) {
       continuationRequests += 1;
       try {
@@ -1030,24 +1066,41 @@ class InnerTubeSearchService
             songParser: _parser,
             albumParser: _albumParser,
             isAlbum: isAlbum,
+            albumBrowseId: isAlbum ? browseId : null,
             // Continuations can start with duplicates from earlier pages;
             // inspect their full bounded batch before merging unique songs.
-            limit: maxDetailResults,
+            limit: fullPlaylist ? limit : maxDetailResults,
+            fullPlaylist: fullPlaylist,
             fallbackAlbumTitle: page.albumTitle,
+            fallbackReleaseYear: page.releaseYear,
             fallbackAlbumArtists: page.albumArtists,
             fallbackAlbumArtistBrowseIds: page.albumArtistBrowseIds,
           ).parse,
         );
         addPage(page);
+        if (fullPlaylist &&
+            page.playlistRowCount == 0 &&
+            !(page.continuation == null && declaredCount == observedRows)) {
+          complete = false;
+        }
         continuation = page.continuation;
       } on InnerTubeException {
         if (songs.isEmpty) rethrow;
+        complete = false;
         break;
       }
     }
     return _InnerTubeDetailPage(
       header: initialHeader,
       songs: List.unmodifiable(songs),
+      isComplete:
+          !fullPlaylist ||
+          (complete &&
+              continuation == null &&
+              observedRows <= limit &&
+              !(continuationRequests == 0 &&
+                  (observedRows == 0 || (declaredCount ?? 0) >= 100) &&
+                  (declaredCount ?? 0) > observedRows)),
     );
   }
 
@@ -1583,6 +1636,7 @@ class InnerTubeSearchService
       artistBrowseIds: song.artistBrowseIds,
       album: song.album,
       albumBrowseId: song.albumBrowseId,
+      releaseYear: song.releaseYear,
       duration: duration,
       thumbnailUrl: song.thumbnailUrl,
     );
@@ -2932,10 +2986,15 @@ final class _InnerTubeArtistSongsResponseParser {
 }
 
 final class _InnerTubeDetailPage {
-  const _InnerTubeDetailPage({required this.header, required this.songs});
+  const _InnerTubeDetailPage({
+    required this.header,
+    required this.songs,
+    this.isComplete = true,
+  });
 
   final _InnerTubeCollectionHeader header;
   final List<InnerTubeSong> songs;
+  final bool isComplete;
 }
 
 final class _ParsedInnerTubeDetailResponse {
@@ -2944,16 +3003,26 @@ final class _ParsedInnerTubeDetailResponse {
     required this.songs,
     required this.continuation,
     this.albumTitle,
+    this.releaseYear,
     this.albumArtists = const [],
     this.albumArtistBrowseIds = const [],
+    this.isPlaylistPage = true,
+    this.playlistRowCount = 0,
+    this.declaredPlaylistCount,
+    this.occurrenceIds = const [],
   });
 
   final _InnerTubeCollectionHeader header;
   final List<InnerTubeSong> songs;
   final String? continuation;
   final String? albumTitle;
+  final int? releaseYear;
   final List<String> albumArtists;
   final List<String?> albumArtistBrowseIds;
+  final bool isPlaylistPage;
+  final int playlistRowCount;
+  final int? declaredPlaylistCount;
+  final List<String> occurrenceIds;
 }
 
 final class _InnerTubeDetailResponseParser {
@@ -2963,9 +3032,12 @@ final class _InnerTubeDetailResponseParser {
     required this.isAlbum,
     required this.limit,
     this.parseHeader = false,
+    this.albumBrowseId,
     this.fallbackAlbumTitle,
+    this.fallbackReleaseYear,
     this.fallbackAlbumArtists = const [],
     this.fallbackAlbumArtistBrowseIds = const [],
+    this.fullPlaylist = false,
   });
 
   final InnerTubeSearchParser songParser;
@@ -2973,16 +3045,68 @@ final class _InnerTubeDetailResponseParser {
   final bool isAlbum;
   final bool parseHeader;
   final int limit;
+  final String? albumBrowseId;
   final String? fallbackAlbumTitle;
+  final int? fallbackReleaseYear;
   final List<String> fallbackAlbumArtists;
   final List<String?> fallbackAlbumArtistBrowseIds;
+  final bool fullPlaylist;
 
   _ParsedInnerTubeDetailResponse parse(Object? payload) {
+    if (fullPlaylist) {
+      const parser = YouTubeMusicAccountParser();
+      final entries = parser.parsePlaylistEntries(payload, startingPosition: 0);
+      final tokens = parser.parsePlaylistEntryContinuationTokens(payload);
+      final recognized =
+          parser.isPlaylistEntryPage(payload) && tokens.length <= 1;
+      final detailSongs = songParser._parse(
+        payload,
+        limit: math.min(limit, innerTubePlaylistResultLimit),
+      );
+      final byId = {for (final song in detailSongs) song.videoId: song};
+      final songs = <InnerTubeSong>[];
+      for (final entry in entries) {
+        final id = entry.videoId;
+        if (!entry.isAvailable || id == null) continue;
+        songs.add(
+          byId[id] ??
+              InnerTubeSong(
+                videoId: id,
+                title: entry.title,
+                artists: entry.artists,
+                artistBrowseIds: entry.artistBrowseIds,
+                album: entry.album,
+                duration: entry.duration,
+                thumbnailUrl: entry.thumbnailUrl,
+              ),
+        );
+      }
+      return _ParsedInnerTubeDetailResponse(
+        header: parseHeader
+            ? _InnerTubeCollectionHeaderParser(songParser).parse(payload)
+            : const _InnerTubeCollectionHeader(),
+        songs: recognized ? songs : detailSongs,
+        continuation: tokens.length == 1 ? tokens.single : null,
+        isPlaylistPage: recognized,
+        playlistRowCount: entries.length,
+        declaredPlaylistCount: parseHeader
+            ? parser
+                  .parsePlaylistHeader(payload, playlistId: 'public')
+                  ?.itemCount
+            : null,
+        occurrenceIds: [
+          for (final entry in entries)
+            if (entry.setVideoId?.isNotEmpty == true) entry.setVideoId!,
+        ],
+      );
+    }
     final album = isAlbum
         ? albumParser._parseSongPage(
             payload,
             limit: limit,
+            albumBrowseId: albumBrowseId,
             fallbackAlbumTitle: fallbackAlbumTitle,
+            fallbackReleaseYear: fallbackReleaseYear,
             fallbackAlbumArtists: fallbackAlbumArtists,
             fallbackAlbumArtistBrowseIds: fallbackAlbumArtistBrowseIds,
           )
@@ -2994,6 +3118,7 @@ final class _InnerTubeDetailResponseParser {
           : const _InnerTubeCollectionHeader(),
       continuation: InnerTubeSearchService._homeContinuationToken(payload),
       albumTitle: album?.albumTitle,
+      releaseYear: album?.releaseYear,
       albumArtists: album?.albumArtists ?? const [],
       albumArtistBrowseIds: album?.albumArtistBrowseIds ?? const [],
     );
@@ -3367,7 +3492,9 @@ class InnerTubeAlbumParser {
   _InnerTubeAlbumSongPage _parseSongPage(
     Object? payload, {
     required int limit,
+    String? albumBrowseId,
     String? fallbackAlbumTitle,
+    int? fallbackReleaseYear,
     List<String> fallbackAlbumArtists = const [],
     List<String?> fallbackAlbumArtistBrowseIds = const [],
   }) {
@@ -3386,6 +3513,18 @@ class InnerTubeAlbumParser {
         ? const _InnerTubeArtists(names: [], browseIds: [])
         : _headerArtists(header);
     final albumTitle = headerAlbumTitle ?? fallbackAlbumTitle;
+    final headerYear = header == null
+        ? null
+        : int.tryParse(
+            _parseMetadata([
+                  ..._songParser._runs(header['subtitle']),
+                  ..._songParser._runs(header['secondSubtitle']),
+                ]).year ??
+                '',
+          );
+    final releaseYear = headerYear != null && headerYear >= 1000
+        ? headerYear
+        : fallbackReleaseYear;
     final albumArtists = headerAlbumArtistMetadata.names.isEmpty
         ? fallbackAlbumArtists
         : headerAlbumArtistMetadata.names;
@@ -3402,6 +3541,7 @@ class InnerTubeAlbumParser {
     );
     return _InnerTubeAlbumSongPage(
       albumTitle: albumTitle,
+      releaseYear: releaseYear,
       albumArtists: List.unmodifiable(albumArtists),
       albumArtistBrowseIds: List.unmodifiable(albumArtistBrowseIds),
       songs: List.unmodifiable(
@@ -3425,12 +3565,23 @@ class InnerTubeAlbumParser {
               ? albumArtistBrowseIds
               : artistBrowseIds;
           final songAlbum = song.album ?? albumTitle;
+          // Rows that explicitly credit another release keep their own
+          // album identity. Do not assign this header's date to that release.
+          final belongsToAlbum =
+              (song.album == null || songAlbum == albumTitle) &&
+              (song.albumBrowseId == null ||
+                  albumBrowseId == null ||
+                  song.albumBrowseId == albumBrowseId);
           return InnerTubeSong(
             videoId: song.videoId,
             title: song.title,
             artists: resolvedArtists,
             artistBrowseIds: resolvedArtistBrowseIds,
             album: songAlbum,
+            albumBrowseId:
+                song.albumBrowseId ?? (belongsToAlbum ? albumBrowseId : null),
+            releaseYear:
+                song.releaseYear ?? (belongsToAlbum ? releaseYear : null),
             duration: song.duration,
             thumbnailUrl: song.thumbnailUrl,
           );
@@ -3869,12 +4020,14 @@ class _InnerTubeAlbumSongPage {
   const _InnerTubeAlbumSongPage({
     required this.songs,
     required this.albumTitle,
+    required this.releaseYear,
     required this.albumArtists,
     required this.albumArtistBrowseIds,
   });
 
   final List<InnerTubeSong> songs;
   final String? albumTitle;
+  final int? releaseYear;
   final List<String> albumArtists;
   final List<String?> albumArtistBrowseIds;
 }

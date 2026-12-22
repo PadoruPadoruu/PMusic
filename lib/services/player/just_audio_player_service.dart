@@ -46,12 +46,10 @@ class JustAudioPlayerService
       // This is independent from InnerTube's 3 MiB URL-validity probe.
       minBufferDuration: Duration(seconds: 6),
       maxBufferDuration: Duration(seconds: 24),
-      // The RMS processor needs 4.5 seconds of causal lookahead to preserve a
-      // musical pause bit-for-bit while still removing an actually long gap
-      // down to its 150/250 ms margins. Starting with less can starve
-      // AudioTrack when a CDN delivers close to real time.
-      bufferForPlaybackDuration: Duration(seconds: 5),
-      bufferForPlaybackAfterRebufferDuration: Duration(seconds: 5),
+      // Start ordinary playback sooner. The Android load control keeps the
+      // five-second causal lookahead only while skip-silence is enabled.
+      bufferForPlaybackDuration: Duration(seconds: 2),
+      bufferForPlaybackAfterRebufferDuration: Duration(seconds: 3),
       prioritizeTimeOverSizeThresholds: true,
       backBufferDuration: Duration(seconds: 1),
     ),
@@ -66,7 +64,7 @@ class JustAudioPlayerService
     BStreamEqualizer? Function(AudioPlayer player)? bstreamEqualizerForPlayer,
     bool? supportsSkipSilence,
     Duration skipSilenceWriteTimeout = const Duration(seconds: 2),
-    Duration operationTimeout = const Duration(seconds: 45),
+    Duration operationTimeout = const Duration(seconds: 60),
     JustAudioOperationDeadline? operationDeadline,
     JustAudioRemoteDiagnosticProbe? remoteDiagnosticProbe,
   }) : _notificationArtworkService =
@@ -122,6 +120,19 @@ class JustAudioPlayerService
     // second. These listeners follow the authoritative deck when crossfade
     // promotion swaps its role with the prepared deck.
     _primarySubscriptions.addAll([
+      player.positionDiscontinuityStream.listen((change) {
+        if (!identical(player, _player) ||
+            _sourceLoadPending ||
+            _repeatMode == PlaybackRepeatMode.off ||
+            change.reason != PositionDiscontinuityReason.autoAdvance ||
+            change.event.currentIndex == null ||
+            change.event.currentIndex != change.previousEvent.currentIndex ||
+            !_primaryStillRepresentsSnapshot) {
+          return;
+        }
+        _nativeRepeatCount++;
+        _emit(_snapshot.copyWith(position: player.position));
+      }),
       player
           .createPositionStream(
             minPeriod: const Duration(milliseconds: 250),
@@ -506,6 +517,7 @@ class JustAudioPlayerService
   TrackInfo? _activeRemoteTrack;
   bool _shuffleEnabled = false;
   PlaybackRepeatMode _repeatMode = PlaybackRepeatMode.off;
+  int _nativeRepeatCount = 0;
   List<String> _localQueueIds = const [];
   List<LocalTrack> _localQueueTracks = const [];
   bool _nativeLocalQueueLoaded = false;
@@ -1102,9 +1114,18 @@ class JustAudioPlayerService
           (detectedDuration - duration).abs() > audioUpgradeDurationTolerance) {
         return false;
       }
-      await incoming
-          .seek(outgoing.position, index: index)
-          .timeout(_operationTimeout);
+      const alignmentTolerance = Duration(milliseconds: 50);
+      bool needsAlignment() =>
+          incoming.currentIndex != index ||
+          (incoming.position - outgoing.position).abs() > alignmentTolerance;
+      // The standby was loaded at the outgoing deck's position. If it is
+      // already aligned, seeking again can discard the FLAC buffer and ask
+      // the CDN for the very same range. Keep that decoder work instead.
+      if (needsAlignment()) {
+        await incoming
+            .seek(outgoing.position, index: index)
+            .timeout(_operationTimeout);
+      }
       if (!isCurrent()) return false;
       if (incoming.processingState != ProcessingState.ready) {
         await incoming.playerStateStream
@@ -1114,11 +1135,13 @@ class JustAudioPlayerService
             .timeout(_operationTimeout);
       }
       if (!isCurrent()) return false;
-      // The first seek may have waited for a decoder buffer. Align once more
-      // inside that now-warm range, then start muted without pausing the source.
-      await incoming
-          .seek(outgoing.position, index: index)
-          .timeout(_operationTimeout);
+      // The first alignment may have waited for a decoder buffer. Correct
+      // drift only if the outgoing position advanced enough to need it.
+      if (needsAlignment()) {
+        await incoming
+            .seek(outgoing.position, index: index)
+            .timeout(_operationTimeout);
+      }
       if (!isCurrent()) return false;
       unawaited(_playCrossfadeIncoming(incoming, generation, prepared));
       if (!incoming.playing ||
@@ -1135,8 +1158,7 @@ class JustAudioPlayerService
       // Starting a prepared decoder can buffer after the last seek while the
       // original keeps advancing. Align again after that readiness boundary,
       // before either deck's gain changes, instead of exposing an old clock.
-      if ((incoming.position - outgoing.position).abs() >
-          const Duration(milliseconds: 50)) {
+      if (needsAlignment()) {
         await incoming
             .seek(outgoing.position, index: index)
             .timeout(_operationTimeout);
@@ -1150,6 +1172,7 @@ class JustAudioPlayerService
         }
       }
       if (!isCurrent() ||
+          incoming.currentIndex != index ||
           (incoming.position - outgoing.position).abs() >
               const Duration(milliseconds: 250)) {
         return false;
@@ -3515,7 +3538,13 @@ class JustAudioPlayerService
     if (_disposed) {
       return;
     }
-    snapshot = snapshot.copyWith(playWhenReady: _playWhenReady);
+    snapshot = snapshot.copyWith(
+      playWhenReady: _playWhenReady,
+      isBuffering:
+          _player.processingState == ProcessingState.buffering ||
+          _player.processingState == ProcessingState.loading,
+      nativeRepeatCount: _nativeRepeatCount,
+    );
     _snapshot = snapshot;
     if (!_snapshotController.isClosed) {
       _snapshotController.add(snapshot);
