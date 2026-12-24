@@ -3671,7 +3671,7 @@ const Map<String, List<String>> _appStringTranslations = <String, List<String>>{
     '用于统计和推荐的新播放记录已暂停。',
     '統計とおすすめのための新しい再生履歴の記録を一時停止しています。',
     '用於統計和推薦的新播放紀錄已暫停。',
-    ],
+  ],
   'Clear history and recommendations': <String>[
     'Limpar histórico e recomendações',
     'Effacer l\'historique et les recommandations',
