@@ -3687,6 +3687,7 @@ const Map<String, List<String>> _appStringTranslations = <String, List<String>>{
         '다운로드, 즐겨찾기 또는 재생 목록을 제거하지 않고 지역 신호 및 개인화된 캐시를 삭제합니다.',
         '删除本地信号和个性化缓存，而不删除下载、收藏夹或播放列表。',
         'ダウンロード、お気に入り、またはプレイリストを削除せずに、ローカル信号と個人用キャッシュを削除します。',
+        '刪除本地訊號和個人化快取，而不刪除下載、收藏夾或播放列表。',
       ],
   'Clear history and recommendations?': <String>[
     'Limpar histórico e recomendações?',
