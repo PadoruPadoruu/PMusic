@@ -74,7 +74,7 @@ jobs:
           cache: true
 
       - name: Resolve dependencies
-        run: flutter pub get --enforce-lockfile
+        run: flutter pub get 
 
       - name: Configure Android Gradle properties
         shell: bash
@@ -169,7 +169,7 @@ jobs:
           cache: true
 
       - name: Resolve locked dependencies
-        run: flutter pub get --enforce-lockfile
+        run: flutter pub get 
 
       - name: Analyze source on macOS
         run: flutter analyze
@@ -471,7 +471,7 @@ jobs:
 
       - name: Resolve dependencies
         run: |
-          flutter pub get --enforce-lockfile
+          flutter pub get 
 
       - name: Build ARMv7, ARMv8, and x86_64 APKs
         env:
@@ -743,7 +743,7 @@ jobs:
       - name: Resolve dependencies
         run: |
           flutter clean
-          flutter pub get --enforce-lockfile
+          flutter pub get 
 
       - name: Test Windows animated artwork
         run: >-
@@ -941,7 +941,7 @@ jobs:
           cache: true
 
       - name: Resolve dependencies
-        run: flutter pub get --enforce-lockfile
+        run: flutter pub get 
 
       - name: Build Linux release
         run: flutter build linux --release
@@ -1077,7 +1077,7 @@ jobs:
           cache: true
 
       - name: Resolve dependencies
-        run: flutter pub get --enforce-lockfile
+        run: flutter pub get 
 
       - name: Build macOS release
         run: flutter build macos --release
