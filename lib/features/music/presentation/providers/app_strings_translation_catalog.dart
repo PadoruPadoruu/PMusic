@@ -3704,6 +3704,7 @@ const Map<String, List<String>> _appStringTranslations = <String, List<String>>{
         'BStream은 귀하의 청취를 통해 배운 내용을 잊어버릴 것입니다. 다운로드, 즐겨찾기 및 재생 목록은 그대로 유지됩니다.',
         'BStream 会忘记它从您的聆听中学到的内容。下载、收藏夹和播放列表将保持不变。',
         'BStreamは、聞いて学んだことを忘れてしまいます。ダウンロード、お気に入り、プレイリストはそのまま残ります。',
+        '此裝置上的聆聽記錄、各年度統計資料及已儲存的推薦內容都將刪除。',
       ],
   'History and recommendations cleared.': <String>[
     'Histórico e recomendações apagados.',
